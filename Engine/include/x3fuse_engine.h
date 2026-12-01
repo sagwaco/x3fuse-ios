@@ -40,8 +40,8 @@ extern "C" {
 typedef enum {
     X3F_OK = 0,
     X3F_ERR_INVALID = 1,     /* Bad argument, recipe or document JSON, range. */
-    X3F_ERR_UNSUPPORTED = 2, /* Not X3F or X3I middle exposure, X3I merge,
-                                or an incompatible edit decoder/version. */
+    X3F_ERR_UNSUPPORTED = 2, /* Unsupported source, SFD layout/memory budget,
+                                or incompatible edit decoder/version. */
     X3F_ERR_CANCELLED = 3,
     X3F_ERR_GPU = 4,         /* No GPU, device lost, or app in background. */
     X3F_ERR_IO = 5,
@@ -83,20 +83,25 @@ void x3f_cancel_free(X3fCancel *cancel);
 bool x3f_cancel_is_set(const X3fCancel *cancel);
 
 /*
- * Opens externally decoded Apple RAW DNG. Borrow rgba until this call returns.
+ * Opens externally decoded Apple RAW (DNG or camera RAW) or an ImageIO photo.
+ * Borrow rgba until this call returns.
  * It contains exactly width * height * 4 initialized, aligned floats, tightly
  * packed, top-down, extended-linear sRGB. RGB must be finite; alpha must be 1.
  * Keep negative and above-one RGB. Force decode orientation up; pass the source
- * EXIF orientation separately. Pixels must cover the native default-cropped frame and have
- * as-shot WB and file BaselineExposure applied exactly once. Swift must validate
- * DNG crop, scale, active area and decoder settings before this call.
+ * EXIF orientation separately. Pixels cover the native default-cropped RAW frame
+ * with as-shot WB and file BaselineExposure applied exactly once, or the full
+ * primary ImageIO photo (not an embedded thumbnail), alpha flattened on black
+ * in linear sRGB. Swift validates source type/geometry and decoder settings;
+ * DNG additionally requires validated crop, scale and active area.
  * metadata_json requires: width:u32, height:u32, orientation:1..8,
- * sourceRevision:lowercase file SHA256, decoderIdentity:apple-raw-v1:<OS/build>:<decoder>,
+ * sourceRevision:lowercase file SHA256, decoderIdentity one of:
+ * apple-raw-v1:<OS/build>:<decoder> (DNG), apple-imageio-v1:<source UTI>
+ * or apple-camera-raw-v1:<OS/build>:<source UTI>:<decoderVersion>,
  * baselineExposure:finite number (evidence only), asShotTemperature:positive f32.
- * Identity is printable ASCII without spaces, at most 256 bytes, with nonempty
- * OS/build and decoder fields. Encode OS spaces as underscores.
- * Append :default-crop-v1 for default-crop or implicit-geometry interpretation.
- * Preserve the exact existing identity for explicit full-area interpretation.
+ * Identity is printable ASCII without spaces, at most 256 bytes. RAW identities
+ * include a nonempty OS/build and decoder; encode OS spaces as underscores.
+ * DNG appends :default-crop-v1 for default-crop or implicit geometry. Keep the
+ * exact existing identity for explicit full-area interpretation.
  * Optional paired originalWidth/originalHeight:u32 give the unscaled, un-oriented
  * default-cropped frame size, not the sensor active frame size;
  * omit both for full buffers. Source size must cover the decoded dimensions
@@ -106,9 +111,9 @@ bool x3f_cancel_is_set(const X3fCancel *cancel);
  * JPEG/TIFF export from reduced buffers is unsupported. Reopen full pixels first.
  * No unknown keys. The engine copies RGB, checks the
  * source hash and stable stamp, and does not retain rgba. out is NULL on error.
- * DNG sessions require denoise=0, default denoiseOptions, as-shot WB and no
- * Foveon controls or explicit dngDemosaic. Sigma DNG export is unavailable.
- * DNG documents use native-only version 3 with decoderIdentity. Desktop version
+ * Apple-decoded sessions require denoise=0, default denoiseOptions, as-shot WB
+ * and no Foveon controls or explicit dngDemosaic. Sigma DNG export is unavailable.
+ * Apple-decoded documents use native-only version 3 with decoderIdentity. Desktop version
  * 1/2 documents are incompatible. Do not offer desktop sidecar exchange.
  */
 X3fStatus x3f_session_open_apple_raw(const char *source_path, const float *rgba,
@@ -118,6 +123,8 @@ X3fStatus x3f_session_open_apple_raw(const char *source_path, const float *rgba,
 
 /*
  * Opens and prepares the RAW at path: X3F, or the middle exposure of X3I.
+ * Only an explicit merge recipe requests SFD for later rendering; original
+ * conversion always uses the middle exposure.
  * Other formats (DNG, JPEG, PNG, TIFF) return X3F_ERR_UNSUPPORTED. Open one
  * session per source. cancel can be NULL.
  */
@@ -127,10 +134,13 @@ X3fStatus x3f_session_open(const char *path, const X3fCancel *cancel,
 /*
  * Writes owned JSON to *out_json:
  * {"sourceRevision": "<sha256 hex of the file>", "renderVersion": 20,
- *  "kind": "x3f" | "x3i" | "dng",
- *  "decoderIdentity": null | "apple-raw-v1:<OS/build>:<decoder>",
+ *  "kind": "x3f" | "x3i" | "dng" | "photo" | "cameraRaw",
+ *  "decoderIdentity": null | <Apple decoder identity, above>,
  *  "width": u32, "height": u32,          oriented, before crop
+ *  "isProxy": bool,
+ *  "sfdRequiredBytes": u64 | null,   estimated memory required for a supported X3I merge
  *  "asShotTemperature": f32, "asShotTint": f32,
+ *  "asShotGains": [f32, f32, f32] | null,   R/G/B gains for a prepared Sigma scene
  *  "cameraProfiles": [{"id": "Standard", "name": "Standard"}, ...],
  *  "asShotProfile": "Standard",
  *  "defaultRecipe": { canonical EditRecipe, the camera defaults }}
@@ -145,12 +155,23 @@ X3fStatus x3f_session_info(X3fSession *session, char **out_json, char **error);
 
 /*
  * Parses recipe_json with desktop defaults, validates it, and writes the
- * canonical JSON. With a session, it also applies the source rules (X3I
- * merge and dngDemosaic are rejected). session can be NULL.
+ * canonical JSON. With a session, it rejects explicit dngDemosaic and
+ * permits x3iSource=merge only for a supported X3I layout (sfdRequiredBytes
+ * non-null). Render admission also checks live memory. session can be NULL.
  */
 X3fStatus x3f_recipe_normalize(const X3fSession *session,
                                const char *recipe_json, char **out_json,
                                char **error);
+
+/*
+ * Sample a neutral patch at normalized top-left coordinates (x,y in 0..1)
+ * of the complete, edited Sigma preview. Pass the recipe used for that preview.
+ * Requires its prepared scene. Returns an owned, validated recipe; changes no files.
+ * Calibrated color updates temperature/tint. Full spectrum updates rawColor.gains.
+ */
+X3fStatus x3f_session_pick_wb(const X3fSession *session, const char *recipe_json,
+                              float x, float y, const X3fCancel *cancel,
+                              char **out_json, char **error);
 
 /*
  * Applies patch_json to the canonical form of recipe_json and writes the
@@ -194,11 +215,11 @@ X3fStatus x3f_film_catalog(char **out_json, char **error);
 /*
  * A document is {"version", "sourceRevision", "revision", "updatedMs",
  * "recipe"}, as the desktop writes it. The engine accepts versions 1 and 2,
- * up to 1 MiB. DNG uses native-only version 3 with decoderIdentity; the session
+ * up to 1 MiB. Apple sources use native-only version 3 with decoderIdentity; the session
  * requires the same decoder identity. Version 1/2 documents are Sigma-only.
  *
  * Validates document_json for the session source and writes a version 2 (Sigma)
- * or version 3 (Apple RAW DNG)
+ * or version 3 (Apple source)
  * document to *out_json and its canonical recipe to *out_recipe_json (can be
  * NULL; store these bytes, do not re-encode the recipe). *edited (can be NULL) is
  * false when the recipe is the camera defaults. A version 1 document that
@@ -257,9 +278,10 @@ X3fStatus x3f_session_render(X3fSession *session, const char *recipe_json,
 
 /*
  * Export rules for all formats:
- * - The engine writes a temporary file ".<name>.<pid>.partial" in the
- *   out_path directory, then renames it. It removes the temporary file on
- *   error or cancel.
+ * - The engine writes and syncs a private file, then atomically publishes it.
+ *   On iOS, same-volume outputs stage under <app temporary>/X3FusePublish-v1,
+ *   so crash leftovers are purgeable. Other volumes and hosts stage alongside
+ *   out_path. Only this call's temporary files are removed on return.
  * - With replace false, an existing out_path is kept and the call returns
  *   X3F_ERR_EXISTS. Pass true only after the user approved the replacement.
  * - out_path can never be the source RAW (X3F_ERR_INVALID).
@@ -285,6 +307,22 @@ X3fStatus x3f_session_export_tiff(X3fSession *session, const char *recipe_json,
                                   char **error);
 
 /*
+ * Configurable rendered output. options_json is UTF-8 JSON, for example:
+ * {"format":"jpeg","jpegQuality":95,"compress":true,"colorProfile":"srgb",
+ *  "resize":{"maxWidth":2048,"maxHeight":2048,"method":"lanczos3"}}
+ * format: jpeg (8-bit) or tiff (16-bit); jpegQuality: 1..100; compress:
+ * lossless TIFF compression; colorProfile: srgb, adobeRgb or proPhotoRgb.
+ * ICC matches the rendered pixels; orientation is baked in. Omit resize
+ * or pass null for full size. Otherwise both limits are 1..65535; method:
+ * nearest, bilinear, area, bicubic or lanczos3. Downsize only, after edits.
+ * Requires full-resolution source pixels even when resizing.
+ */
+X3fStatus x3f_session_export_rendered(X3fSession *session, const char *recipe_json,
+                                      const char *out_path, const char *options_json,
+                                      bool replace, const X3fCancel *cancel,
+                                      char **error);
+
+/*
  * Converts the original RAW to DNG with x3f-core, as the desktop batch does:
  * all camera Color Mode profiles with as shot as the default, metadata from
  * x3f-core only (no ExifTool tags). Recipes do not apply. X3I uses the middle
@@ -304,6 +342,43 @@ X3fStatus x3f_session_export_dng(X3fSession *session, const char *out_path,
                                  bool highlight_recovery, bool replace,
                                  const X3fCancel *cancel, char **warnings_json,
                                  char **error);
+
+typedef enum {
+    X3F_ORIGINAL_DNG = 0,
+    X3F_ORIGINAL_TIFF = 1,
+    X3F_EMBEDDED_JPEG = 2,
+} X3fOriginalFormat;
+
+/* Blocking, path-only Sigma conversion. No session or edit recipe required.
+ * Use on a serial worker. Reads X3F or X3I middle exposure, never merges.
+ * TIFF is core's 16-bit sRGB conversion, DNG as above, JPEG is a byte copy
+ * of the embedded JPEG (no RAW decode, fails if absent). Lossless compression
+ * is available for TIFF/DNG only. Recovery and opcodes are DNG-only; pass
+ * NULL for opcodes unless exporting a DNG without recovery. No overwrite.
+ * Limits: 32 MP sensor sections, 192 MiB per frame, 1 GiB per X3I, 64 MiB
+ * embedded JPEG for extraction. Cancellation before publication leaves no output.
+ * The optional warnings_json receives an owned JSON array on success. */
+X3fStatus x3f_original_convert(const char *source_path, const char *out_path,
+                               X3fOriginalFormat format, bool compress,
+                               bool highlight_recovery, const char *opcodes_dir,
+                               const X3fCancel *cancel, char **warnings_json,
+                               char **error);
+
+/* Configurable original conversion; same cancel, path and no-overwrite rules.
+ * options_json: UTF-8 object <= 4096 bytes. {} keeps the standard defaults.
+ * TIFF/DNG: compress(bool, false), denoiseIntensity(0..10, 10), denoiseOptions
+ * {algorithm:"nlm"|"bm3d",luminance:bool,chroma:bool,strength:0.1..3,
+ *  nlm:{lumaPatch,chromaPatch:odd 1..9,lumaSearch,chromaSearch:odd 1..31}}.
+ * DNG only: highlightRecovery(bool, false); same bundled-opcodes rules as above.
+ * TIFF only: colorProfile("srgb"|"adobeRgb"|"proPhotoRgb"|"none"), cineon(bool),
+ * colorMode(null, "as-shot" or named Sigma camera mode). Cineon needs an RGB
+ * profile; camera modes need an RGB profile without Cineon. Unsupported named
+ * modes fall back to Standard or no mode with a warning. Embedded JPEG takes {}.
+ * Unknown keys/invalid modes are rejected. No edit recipe is used. */
+X3fStatus x3f_original_convert_options(const char *source_path, const char *out_path,
+                                       X3fOriginalFormat format, const char *options_json,
+                                       const char *opcodes_dir, const X3fCancel *cancel,
+                                       char **warnings_json, char **error);
 
 /* Frees the pixels and sets the frame to zero. NULL and a zero frame are safe. */
 void x3f_frame_free(X3fFrame *frame);

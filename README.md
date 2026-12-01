@@ -1,13 +1,15 @@
 # X3Fuse Native
 
-Native Swift iPhone and iPad RAW editor prototype. The app uses SwiftUI controls,
-a MetalKit viewport with pinch zoom, pan, and double-tap fit, and the existing calibrated Rust renderer through a C ABI.
+A native iPhone and iPad photo editor for Sigma RAW, supported camera RAW, and
+ordinary photographs. SwiftUI and PhotoKit provide the library, MetalKit displays
+the image, and the shared X3Fuse Rust renderer develops the pixels. No web view.
 Minimum deployment target: iOS and iPadOS 17. Builds target ARM64 devices and
 Apple Silicon simulators.
 
 ## Build
 
-Install Xcode, Rust through rustup, and XcodeGen. Complete Xcode first-launch setup.
+On an Apple Silicon Mac, install Xcode, Rust through rustup, and XcodeGen.
+Open Xcode once and complete its first-launch setup. From this repository:
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
@@ -17,20 +19,53 @@ open X3FuseNative.xcodeproj
 ```
 
 Select the X3FuseNative target, enable automatic signing, choose your development
-team, select your connected device, and run. Use Release for performance checks.
+team, select your connected iPhone or iPad, and run. Enable Developer Mode and
+trust the Mac if iOS asks. If your team cannot register this bundle identifier,
+change the app target's identifier to one your team owns. Use Release for performance checks.
 The app has bundle ID `com.sagwa.X3Fuse.native`; it can coexist with X3Fuse.
 Node, Vite, and Tauri are not required. Rebuild the framework after engine changes.
 
-## Current workflow
+## From camera to edit
 
-Import X3F, X3I, or supported DNG files through Files. The app copies each file into a unique
-Application Support asset directory. X3I uses the middle exposure. Originals
-remain unchanged. The library restores imported copies at launch.
+- Swipe through the animated introduction. **Allow Photo Access** opens the system
+  prompt and takes you to Photos if you grant access. **Use Files Only**, denial,
+  and restricted access do not prevent editing files.
+- In **Photos**, browse all photos, favorites, or an album. Tap to import and
+  edit, or select several originals. Limited access shows only the permitted
+  assets and offers **Manage**. An iCloud original may need to download.
+  RAW+JPEG pairs prefer the original RAW, not a JPEG rendition.
+- In **Library → +**, choose **Import from Files** for one or more photos, or
+  **Import Folder** for a camera's DCIM folder. Use the native Files browser's
+  Locations list for a mounted SD card, USB drive, or file provider. You can eject
+  the drive **after the copy finishes**. Import creates an independent, persistent
+  copy per file, including when two cards use the same filename. It does not
+  write a sidecar to the original or modify anything in Photos. You can also
+  drop original files from Files onto the library grid. If a provider offers
+  only a rendition or a link, use the Files picker instead.
+- Browse thumbnails, search filenames, sort, and filter by type. Long-press a tile
+  to pick, reject, or rate it. Flags and stars are independent of edit recipes.
+  Use Select for a batch, or More → Export All. To free device storage,
+  long-press an import and confirm **Remove Imported Copy**. This removes its
+  local original, recipe and marks, not the camera-card file, Photos asset, or
+  exports. Unrecognized files or unsupported edits block removal.
+- Tap a tile for the darkroom. On iPhone the controls sit below the canvas; with
+  more width they move beside it. Pinch to zoom, drag to pan, double-tap to fit.
+  Undo/Redo groups a slider drag into one edit. Tap the chart to show the RGB
+  histogram, then use the adjacent picker for a luma waveform, RGB parade or
+  vectorscope. Scopes analyze the rendered preview.
+  **Compare with Original** aligns both sides to your framing. **Image info**
+  shows available capture tags such as shutter speed, ISO, lens and focal length.
+
+Supported inputs are X3F, X3I, supported DNG and Apple-supported camera RAW
+(including supported ARW and RW2 bodies), JPEG, HEIC/HEIF, PNG and TIFF. X3I
+defaults to its middle exposure. Explicit SFD merging is restricted to measured
+layouts **and** sufficient available process memory; see [SFD limits](docs/SFD.md).
 
 Edit exposure, white balance, light, and color with native controls. Enable film
 and choose a stock. New photos start with film disabled. Use Crop for corner handles,
-aspect presets, and precise position/size controls. Crop and curve sheets keep a
-draft until Apply; Cancel leaves saved edits unchanged. Rotate left or right in
+aspect presets, and precise position/size controls. Curve, HSL, grading and film
+sheets offer **Preview Draft** to render a change without saving it. Return to
+the controls, then Apply or Cancel. Cancelling keeps the saved edit unchanged. Rotate left or right in
 quarter turns. The curve editor supports master, red, green, and blue channels.
 Add, move, or remove points with touch or the point controls.
 
@@ -79,14 +114,28 @@ For X3F/X3I, import a desktop `.x3fuse.json` sidecar for the selected photo and 
 of the current edits. Its source hash must match. Export a sidecar to a unique folder
 under Documents/Exports with the exact original filename plus `.x3fuse.json`.
 Use Share or Files to copy it beside the matching desktop RAW. Imported files remain
-unchanged. X3I recipes that require merging are rejected on iOS.
+unchanged. A sidecar requiring an unsupported merge or decoder is not applied.
 
-Export a full-resolution sRGB JPEG, rendered 16-bit sRGB TIFF, or (for X3F/X3I) Original DNG to
-Documents/Exports, then use Share or Files. JPEG and TIFF include the edits. Original
-DNG does not bake edits. DNG uses the bundled lens corrections where supported and
-includes core EXIF metadata only. JPEG includes an ICC profile and baked orientation;
-rendered exports do not copy capture EXIF metadata. Exports use unique names.
-Keep the app in the foreground during processing; backgrounding cancels active work.
+**Export and recipes** offers quick sRGB output or a configurable export sheet.
+Rendered JPEG and 16-bit TIFF bake the edits; set the output profile (sRGB,
+Adobe RGB, ProPhoto RGB), JPEG quality or TIFF compression, and optionally fit
+within pixel bounds after crop/rotation, without upscaling. Original DNG, original
+16-bit TIFF and embedded JPEG extraction are separate **Sigma-only** conversions;
+they do not bake your editor settings. X3I original conversions use the middle
+exposure, including if the edited view is merged. A mixed selection with any
+non-Sigma input offers only rendered formats. A camera without an embedded JPEG
+cannot export one. Original DNG and TIFF have independent sensor denoise and
+lossless compression options. Original TIFF supports sRGB, Adobe RGB, ProPhoto,
+or untagged camera space; eligible profiled TIFFs offer Cineon log or a Sigma
+camera mode. Unsupported modes produce a warning. DNG uses bundled lens
+corrections where supported; full desktop ExifTool metadata transfer is not included.
+
+Exports have unique names in **Files → On My iPhone/iPad → X3Fuse → Exports**.
+Use Share, Save to Files, or Save to Photos (a new asset, never a replacement).
+Keep the app in the foreground while processing. Cancelling a batch preserves
+files that finished and does not publish the interrupted file. On a recipe
+conflict, the app offers retry or recovery into a separate copy instead of
+overwriting the stored recipe.
 
 The viewport receives RGBA pixels from the shared GPU renderer and displays them
 through MetalKit. It still reads pixels back from the GPU and uploads the display
@@ -109,8 +158,13 @@ Run the X3FuseNative scheme tests on an iOS simulator. CI builds both Rust
 slices and runs the simulator tests. CI does not establish
 physical-device rendering or performance.
 
-The separate `X3FuseNativeUISmoke` scheme checks the editing sheets with a real
-image and saves screenshots in the test result. First import a copied RAW into
+To run the real Photos-permission and Files-picker import, edit, export and
+relaunch checks on a disposable iPhone simulator, run
+`bash scripts/test-media-workflow.sh` after generating the project. To also
+exercise the actual Files folder picker with a nested DCIM and a real Sigma
+original, run `X3F_MEDIA_RAW_FIXTURE=/path/to/photo.X3F bash scripts/test-media-workflow.sh`.
+The separate `X3FuseNativeUISmoke` scheme also checks first run, editing sheets
+and real RAW fixtures, saving screenshots in the test result. First import a copied RAW into
 the simulator app, or run its `--benchmark` path once. The camera matching tests
 require both `DP2M0643.X3F` and `DP0Q0010.X3F`. Then run:
 
@@ -145,34 +199,36 @@ These samples are a lower bound on peak memory.
 See [performance checks](docs/PERFORMANCE.md) for the fixture matrix and baseline.
 Processing timings do not measure tap latency or display frame rate.
 
-## Remaining migration
+## Native and desktop differences
 
-The current app covers X3F/X3I and restricted Apple RAW DNG import, browsing, local edits, desktop sidecar exchange,
-light and color controls, HSL, color grading, film stocks, crop/rotation, curves,
-noise reduction, advanced film controls, and JPEG/TIFF/DNG export. Remaining work
-includes broader DNG support, metadata parity, larger libraries, and measured UI latency.
-Original TIFF conversion is not included.
+The native app ports the import, browse/cull, edit, sidecar, convert, and batch
+export workflows. It is not a pixel-for-pixel replacement for every feature of
+the Tauri desktop application. In particular:
 
-While cropping, the draft hides existing straightening. Apply restores it; the
-straightened output fits inside the selected rectangle. Reset crop restores the
-camera rectangle while keeping rotation, straighten, pitch, and yaw. Existing
-perspective correction can require a smaller crop to avoid blank corners.
-Precise crop sliders provide an accessible alternative to dragging corners.
+- Apple-decoded inputs use as-shot white balance and the system decoder, not
+  desktop LibRaw/demosaic algorithms, Sigma-specific controls, or desktop RAW
+  sidecars. Supported cameras and DNG geometries vary. Apple RAW recipes are tied
+  to a validated decoder/OS identity; when an old recipe cannot be reopened,
+  **Edit a New Copy** retains the original asset and saved recipe.
+- The Apple import path supports up to 100 MP with a reduced editing buffer.
+  Full-resolution JPEG/TIFF requires a supported source **at or below 24 MP**
+  and sufficient memory. Larger inputs offer an explicitly labeled preview JPEG
+  (actual rendered dimensions, at most 1536 pixels on the long edge), **not**
+  an enlarged preview passed off as a full export. See [DNG details](docs/APPLE_RAW.md).
+- Calibrated camera profiles, full-spectrum mixing, a neutral white-balance
+  sampler and Foveon sensor noise controls are available for compatible Sigma
+  sources. They are not substituted with approximate filters on regular photos.
+- Mobile uses the shared converter without the desktop ExifTool process, Finder
+  Quick Look, desktop localization or desktop window management. One native
+  editing window supports rotation, iPad window resizing and Files drag and drop.
+  Native exports use new files rather than overwriting user-selected destinations.
+- The display is a bounded preview, not a full-resolution 1:1 inspection of
+  every sensor pixel. No frame-rate, thermal budget, or iCloud/USB performance
+  claim is implied by a simulator run. See [device handoff](docs/DEVICE_CHECK.md).
 
-Reset edits stores an explicit default recipe instead of deleting the local edit file. Direct GPU
-presentation and SFD merging need separate memory and timing evidence.
+The DNG smoke suite accepts a small supported full-area fixture (default
+`accepted-linear-o1.dng`, or set the UI test runner's `X3F_DNG_UI_FIXTURE` to
+the imported fixture's basename) and the large Leica `L1003185.DNG`. The Sigma
+suites use `DP2M0643.X3F` and `DP0Q0010.X3F`. These are not bundled.
 
-The source uses GPL-3.0-only. Preserve the renderer attribution and bundled notices.
-
-DNG import uses Apple RAW with as-shot white balance and validated default-crop
-geometry. Editing uses a preview up to 3072 pixels on the longest edge, for stored
-images up to 100 MP. JPEG/TIFF export requires a full decode and remains limited
-to 24 MP; larger files can be edited and saved but cannot yet be exported.
-Non-full user crops and ambiguous geometry are rejected.
-DNG inputs support JPEG/TIFF export, but not DNG conversion or desktop sidecars.
-Saved edits require the same Apple decoder and OS build identity. See the
-[DNG support limits and validation](docs/APPLE_RAW.md).
-
-The DNG UI suite requires a copied supported full-area LinearRaw fixture named
-`accepted-linear-o1.dng` and the Leica `L1003185.DNG` in the isolated test library. It checks exposure edits,
-film toggling, supported export choices, JPEG export, and persistence after relaunch.
+The source is GPL-3.0-only. Preserve the renderer attribution and bundled notices.

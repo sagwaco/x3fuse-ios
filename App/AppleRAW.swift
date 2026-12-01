@@ -50,11 +50,11 @@ enum AppleRAW {
                   extent.width <= CGFloat(width), extent.height <= CGFloat(height),
                   scale == 1 || max(extent.width, extent.height) <= CGFloat(previewMaximumEdge),
                   extent.width * extent.height <= CGFloat(maximumPixels) else {
-                throw AppleRAWError("The RAW output does not match the planned full-area decode.")
+                throw AppleRAWError("The decoded image does not match the planned full-area dimensions.")
             }
             let pixels = UInt64(extent.width) * UInt64(extent.height)
             guard availableMemory >= pixels * 64 + 128 * 1024 * 1024 else {
-                throw AppleRAWError("Not enough available memory to decode the DNG.")
+                throw AppleRAWError("Not enough available memory to decode the image.")
             }
             return (Int(extent.width), Int(extent.height))
         }
@@ -62,6 +62,13 @@ enum AppleRAW {
 
     static func decodePlan(dng: [String: Any], nativeSize: CGSize, mode: DecodeMode) throws -> DecodePlan {
         let (width, height) = try originalDimensions(dng: dng, extent: CGRect(origin: .zero, size: nativeSize))
+        return try decodePlan(width: width, height: height, mode: mode)
+    }
+
+    static func decodePlan(width: Int, height: Int, mode: DecodeMode) throws -> DecodePlan {
+        guard width > 0, height > 0, width <= maximumSourcePixels / height else {
+            throw AppleRAWError("Sources above 100 megapixels or with invalid dimensions are not supported.")
+        }
         if mode == .full { try validateFullExport(width: width, height: height) }
         var scale = mode == .preview ? min(1, Float(previewMaximumEdge) / Float(max(width, height))) : 1
         if Double(max(width, height)) * Double(scale) > Double(previewMaximumEdge), mode == .preview {
@@ -72,7 +79,7 @@ enum AppleRAW {
 
     static func validateFullExport(width: Int, height: Int) throws {
         guard width > 0, height > 0, width <= maximumPixels / height else {
-            throw AppleRAWError("JPEG and TIFF export is unavailable for DNG images above 24 megapixels. You can edit and save a reduced preview. Full-resolution export is planned.")
+            throw AppleRAWError("Full-resolution JPEG and TIFF export is unavailable for images above 24 megapixels. You can still edit the image and save its recipe.")
         }
     }
 
@@ -355,6 +362,60 @@ enum AppleRAW {
         }
     }
 
+    static func configure(_ raw: CIRAWFilter, baseline: Double) throws {
+        raw.exposure = 0
+        raw.baselineExposure = Float(baseline)
+        raw.shadowBias = 0
+        raw.boostAmount = 0
+        raw.boostShadowAmount = 0
+        raw.localToneMapAmount = 0
+        raw.extendedDynamicRangeAmount = 0
+        raw.isGamutMappingEnabled = false
+        raw.scaleFactor = 1
+        raw.isDraftModeEnabled = false
+        raw.orientation = .up
+        func supports(_ capability: String, _ setter: String, _ enabled: () -> Bool) throws -> Bool {
+            // An absent capability selector means this runtime does not expose the feature.
+            guard raw.responds(to: NSSelectorFromString(capability)), enabled() else { return false }
+            guard raw.responds(to: NSSelectorFromString(setter)) else {
+                throw AppleRAWError("The Apple RAW runtime cannot disable a supported adjustment.")
+            }
+            return true
+        }
+        if try supports("isSharpnessSupported", "setSharpnessAmount:", { raw.isSharpnessSupported }) { raw.sharpnessAmount = 0 }
+        if try supports("isDetailSupported", "setDetailAmount:", { raw.isDetailSupported }) { raw.detailAmount = 0 }
+        if try supports("isContrastSupported", "setContrastAmount:", { raw.isContrastSupported }) { raw.contrastAmount = 0 }
+        if try supports("isLuminanceNoiseReductionSupported", "setLuminanceNoiseReductionAmount:", { raw.isLuminanceNoiseReductionSupported }) { raw.luminanceNoiseReductionAmount = 0 }
+        if try supports("isColorNoiseReductionSupported", "setColorNoiseReductionAmount:", { raw.isColorNoiseReductionSupported }) { raw.colorNoiseReductionAmount = 0 }
+        if try supports("isMoireReductionSupported", "setMoireReductionAmount:", { raw.isMoireReductionSupported }) { raw.moireReductionAmount = 0 }
+        // Older SDKs omit these properties even when the runtime implements them.
+        if try supports("isDespeckleSupported", "setDespeckleAmount:", {
+            raw.value(forKey: "despeckleSupported") as? Bool == true
+        }) {
+            raw.setValue(0, forKey: "despeckleAmount")
+        }
+        if try supports("isLensCorrectionSupported", "setLensCorrectionEnabled:", { raw.isLensCorrectionSupported }) { raw.isLensCorrectionEnabled = false }
+    }
+
+    static func linearPixels(_ image: CIImage, plan: DecodePlan, availableMemory: UInt64,
+                             normalizeCoverage: Bool, checkCancellation: () throws -> Void) throws -> [Float] {
+        let (width, height) = try plan.outputDimensions(image.extent, availableMemory: availableMemory)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else {
+            throw AppleRAWError("The linear RAW color space is unavailable.")
+        }
+        let context = CIContext(options: [.workingColorSpace: colorSpace, .workingFormat: CIFormat.RGBAf])
+        defer { context.clearCaches() }
+        var rgba = [Float](repeating: .nan, count: width * height * 4)
+        try checkCancellation()
+        rgba.withUnsafeMutableBytes { pixels in
+            context.render(image, toBitmap: pixels.baseAddress!, rowBytes: width * 16,
+                           bounds: image.extent, format: .RGBAf, colorSpace: colorSpace)
+        }
+        try checkCancellation()
+        try validatePixels(&rgba, isReducedPreview: normalizeCoverage, checkCancellation: checkCancellation)
+        return rgba
+    }
+
     // Call this helper on a background serial queue.
     static func decode(url: URL, availableMemory: UInt64, mode: DecodeMode = .preview, checkCancellation: () throws -> Void) throws -> AppleRAWImage {
         try autoreleasepool {
@@ -391,58 +452,16 @@ enum AppleRAW {
                   (500...50000).contains(raw.neutralTemperature) else {
                 throw AppleRAWError("The DNG exposure or white balance metadata is unsupported.")
             }
-            raw.exposure = 0
-            raw.baselineExposure = Float(baseline)
-            raw.shadowBias = 0
-            raw.boostAmount = 0
-            raw.boostShadowAmount = 0
-            raw.localToneMapAmount = 0
-            raw.extendedDynamicRangeAmount = 0
-            raw.isGamutMappingEnabled = false
-            raw.scaleFactor = 1
-            raw.isDraftModeEnabled = false
-            raw.orientation = .up
-            func supports(_ capability: String, _ setter: String, _ enabled: () -> Bool) throws -> Bool {
-                // An absent capability selector means this runtime does not expose the feature.
-                guard raw.responds(to: NSSelectorFromString(capability)), enabled() else { return false }
-                guard raw.responds(to: NSSelectorFromString(setter)) else {
-                    throw AppleRAWError("The Apple RAW runtime cannot disable a supported adjustment.")
-                }
-                return true
-            }
-            if try supports("isSharpnessSupported", "setSharpnessAmount:", { raw.isSharpnessSupported }) { raw.sharpnessAmount = 0 }
-            if try supports("isDetailSupported", "setDetailAmount:", { raw.isDetailSupported }) { raw.detailAmount = 0 }
-            if try supports("isContrastSupported", "setContrastAmount:", { raw.isContrastSupported }) { raw.contrastAmount = 0 }
-            if try supports("isLuminanceNoiseReductionSupported", "setLuminanceNoiseReductionAmount:", { raw.isLuminanceNoiseReductionSupported }) { raw.luminanceNoiseReductionAmount = 0 }
-            if try supports("isColorNoiseReductionSupported", "setColorNoiseReductionAmount:", { raw.isColorNoiseReductionSupported }) { raw.colorNoiseReductionAmount = 0 }
-            if try supports("isMoireReductionSupported", "setMoireReductionAmount:", { raw.isMoireReductionSupported }) { raw.moireReductionAmount = 0 }
-            // Older SDKs omit these properties even when the runtime implements them.
-            if try supports("isDespeckleSupported", "setDespeckleAmount:", {
-                raw.value(forKey: "despeckleSupported") as? Bool == true
-            }) {
-                raw.setValue(0, forKey: "despeckleAmount")
-            }
-            if try supports("isLensCorrectionSupported", "setLensCorrectionEnabled:", { raw.isLensCorrectionSupported }) { raw.isLensCorrectionEnabled = false }
+            try configure(raw, baseline: baseline)
             // Scaling can change the decoder's native size. Check source geometry first.
             _ = try originalDimensions(dng: dng, extent: CGRect(origin: .zero, size: raw.nativeSize))
             raw.scaleFactor = plan.scale
             try checkCancellation()
             guard let image = raw.outputImage else { throw AppleRAWError("Apple RAW could not decode this DNG.") }
             try checkCancellation()
-            let (width, height) = try plan.outputDimensions(image.extent, availableMemory: availableMemory)
-            guard let colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else {
-                throw AppleRAWError("The linear RAW color space is unavailable.")
-            }
-            let context = CIContext(options: [.workingColorSpace: colorSpace, .workingFormat: CIFormat.RGBAf])
-            defer { context.clearCaches() }
-            var rgba = [Float](repeating: .nan, count: width * height * 4)
-            try checkCancellation()
-            rgba.withUnsafeMutableBytes { pixels in
-                context.render(image, toBitmap: pixels.baseAddress!, rowBytes: width * 16,
-                               bounds: image.extent, format: .RGBAf, colorSpace: colorSpace)
-            }
-            try checkCancellation()
-            try validatePixels(&rgba, isReducedPreview: plan.scale < 1, checkCancellation: checkCancellation)
+            let rgba = try linearPixels(image, plan: plan, availableMemory: availableMemory,
+                                        normalizeCoverage: plan.scale < 1, checkCancellation: checkCancellation)
+            let width = Int(image.extent.width), height = Int(image.extent.height)
             guard try sourceHash(url, checkCancellation: checkCancellation) == revision else {
                 throw AppleRAWError("The DNG changed during decoding. The source was kept unchanged.")
             }

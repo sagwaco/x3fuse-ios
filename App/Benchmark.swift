@@ -43,12 +43,6 @@ extension AssetLibrary {
         for name in ["Exports", "Benchmarks"] {
             let directory = documents.appendingPathComponent(name, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            if name == "Exports" {
-                for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                    where file.lastPathComponent.hasPrefix(".") && file.pathExtension == "partial" {
-                    try FileManager.default.removeItem(at: file)
-                }
-            }
         }
     }
 

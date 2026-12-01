@@ -4,7 +4,12 @@
 //! recovery on, the recipe denoise, the camera calibration from the file, and
 //! `Renderer::render_prepared`. Apple RAW supplies validated decoded RGB.
 mod apple_raw;
+pub mod conversion;
 mod edits;
+mod picker;
+pub use picker::x3f_session_pick_wb;
+pub mod rendered_output;
+mod sfd;
 pub use apple_raw::x3f_session_open_apple_raw;
 pub use edits::Document;
 use serde_json::json;
@@ -109,6 +114,8 @@ pub enum Kind {
     X3f,
     X3i,
     Dng,
+    CameraRaw,
+    Photo,
 }
 
 /// Reads the magic bytes. Only X3F and X3I open.
@@ -143,7 +150,8 @@ fn sha256(path: &Path, cancel: &AtomicBool) -> Result<String> {
 
 /// The preparation settings that change the scene.
 fn scene_key(recipe: &EditRecipe) -> String {
-    serde_json::to_string(&(recipe.denoise, recipe.denoise_options)).unwrap_or_default()
+    serde_json::to_string(&(recipe.denoise, recipe.denoise_options, recipe.x3i_source))
+        .unwrap_or_default()
 }
 
 pub struct Session {
@@ -158,6 +166,7 @@ pub struct Session {
     /// None after a failed or cancelled preparation. The next render retries.
     prepared: Option<PreparedImage>,
     prepared_key: String,
+    sfd_required_bytes: Option<u64>,
     /// The source file identity when it was hashed.
     stamp: Stamp,
     decoder_identity: Option<String>,
@@ -190,14 +199,30 @@ fn prepare(
     profiles: &x3f_render::CameraProfiles,
     cancel: &AtomicBool,
 ) -> Result<PreparedImage> {
+    let merging = recipe.x3i_source == X3iSource::Merge;
+    let _admission = merging.then(|| sfd::begin(path, cancel)).transpose()?;
     let options = SceneLinearOptions {
         denoise_intensity: recipe.denoise,
         denoise_options: recipe.denoise_options,
         highlight_recovery: true,
-        x3i_source: X3iSource::MiddleExposure,
+        x3i_source: recipe.x3i_source,
         ..Default::default()
     };
-    let scene = x3f_core::prepare_scene_linear(path, &options, cancel, |_| ())?;
+    let mut pressure = false;
+    let scene = x3f_core::prepare_scene_linear(path, &options, cancel, |_| {
+        if merging && sfd::available() < sfd::RESERVE {
+            pressure = true;
+            cancel.store(true, Ordering::SeqCst);
+        }
+    });
+    if pressure {
+        return Err(Error(
+            X3F_ERR_UNSUPPORTED,
+            "Available app memory fell during the SFD merge. Use the middle exposure.".into(),
+        ));
+    }
+    let scene = scene?;
+    check(cancel)?;
     Ok(PreparedImage::new(scene, cancel)?.with_camera_profiles(profiles.clone()))
 }
 
@@ -239,6 +264,9 @@ impl Session {
             kind,
             revision,
             prepared_key: scene_key(&default),
+            sfd_required_bytes: (kind == Kind::X3i)
+                .then(|| sfd::required_bytes(path).ok())
+                .flatten(),
             profiles,
             default,
             size,
@@ -257,12 +285,15 @@ impl Session {
             "sourceRevision": self.revision,
             "decoderIdentity": self.decoder_identity,
             "renderVersion": RENDER_VERSION,
-            "kind": match self.kind { Kind::X3f => "x3f", Kind::X3i => "x3i", Kind::Dng => "dng" },
+            "kind": match self.kind { Kind::X3f => "x3f", Kind::X3i => "x3i", Kind::Dng => "dng", Kind::CameraRaw => "cameraRaw", Kind::Photo => "photo" },
             "width": width,
             "height": height,
             "isProxy": self.logical_dimensions.is_some(),
+            "sfdRequiredBytes": self.sfd_required_bytes,
             "asShotTemperature": temperature,
             "asShotTint": tint,
+            "asShotGains": self.prepared.as_ref().filter(|_| self.decoder_identity.is_none())
+                .map(|p| x3f_render::as_shot_channel_gains(&p.image().white_balance)),
             "cameraProfiles": self.profiles.available,
             "asShotProfile": self.profiles.as_shot,
             "defaultRecipe": self.default,
@@ -279,7 +310,7 @@ impl Session {
     }
 
     fn check_recipe(&self, recipe: &EditRecipe) -> Result<()> {
-        if self.kind == Kind::Dng {
+        if self.decoder_identity.is_some() {
             recipe.validate_dng(false).map_err(invalid)?;
             if recipe.temperature.is_some()
                 || recipe.tint != 0.
@@ -295,10 +326,10 @@ impl Session {
         if recipe.dng_demosaic.is_some() {
             return Err(invalid("dngDemosaic applies only to DNG"));
         }
-        if recipe.x3i_source != X3iSource::MiddleExposure {
+        if recipe.x3i_source == X3iSource::Merge && self.sfd_required_bytes.is_none() {
             return Err(Error(
                 X3F_ERR_UNSUPPORTED,
-                "X3I merging is unavailable on iOS. Use the middle exposure.".into(),
+                "SFD merging requires a supported X3I capture. Use the middle exposure.".into(),
             ));
         }
         Ok(())
@@ -306,7 +337,7 @@ impl Session {
 
     fn check_document_decoder(&self, document: &Document) -> Result<()> {
         if document.decoder_identity != self.decoder_identity
-            || (self.kind == Kind::Dng) != (document.version == 3)
+            || self.decoder_identity.is_some() != (document.version == 3)
         {
             return Err(Error(
                 X3F_ERR_UNSUPPORTED,
@@ -338,7 +369,11 @@ impl Session {
         if !edited {
             document.recipe = self.default.clone();
         }
-        document.version = if self.kind == Kind::Dng { 3 } else { 2 };
+        document.version = if self.decoder_identity.is_some() {
+            3
+        } else {
+            2
+        };
         Ok((document, edited))
     }
 
@@ -412,7 +447,7 @@ impl Session {
         }
         self.check_source(&AtomicBool::new(false))?;
         let mut document = edits::new_document(&self.revision, recipe, revision, previous_ms)?;
-        if self.kind == Kind::Dng {
+        if self.decoder_identity.is_some() {
             document.version = 3;
             document.decoder_identity = self.decoder_identity.clone();
         }
@@ -424,28 +459,8 @@ impl Session {
         Ok(document)
     }
 
-    /// The canonical output path. Fails for the source RAW, also through
-    /// another name.
     fn target(&self, out: &Path) -> Result<PathBuf> {
-        let name = out
-            .file_name()
-            .ok_or_else(|| invalid("Output path has no file name"))?;
-        let dir = out
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .ok_or_else(|| invalid("Output path needs a directory"))?
-            .canonicalize()?;
-        let target = dir.join(name);
-        let source = fs::metadata(&self.path)?;
-        let same_file = |m: &fs::Metadata| {
-            use std::os::unix::fs::MetadataExt;
-            m.dev() == source.dev() && m.ino() == source.ino()
-        };
-        if target == self.path.canonicalize()? || fs::metadata(&target).is_ok_and(|m| same_file(&m))
-        {
-            return Err(invalid("Output cannot replace the source file"));
-        }
-        Ok(target)
+        export_target(&self.path, out)
     }
 
     fn render_with(
@@ -456,17 +471,19 @@ impl Session {
     ) -> Result<x3f_render::RenderedImage> {
         options.logical_dimensions = self.logical_dimensions;
         let recipe = self.recipe(json)?;
-        if self.kind == Kind::Dng {
+        if self.decoder_identity.is_some() || recipe.x3i_source == X3iSource::Merge {
             self.check_source(cancel)?;
         }
         let key = scene_key(&recipe);
         if self.prepared.is_none() || key != self.prepared_key {
-            if self.kind == Kind::Dng {
-                return Err(invalid("Reopen the DNG to change preparation"));
+            if self.decoder_identity.is_some() {
+                return Err(invalid("Reopen the image to change preparation"));
             }
             // Free the old scene and its GPU texture first to bound memory.
             self.prepared = None;
-            self.prepared = Some(prepare(&self.path, &recipe, &self.profiles, cancel)?);
+            let next = prepare(&self.path, &recipe, &self.profiles, cancel)?;
+            check(cancel)?;
+            self.prepared = Some(next);
             self.prepared_key = key;
         }
         let prepared = self.prepared.as_ref().unwrap();
@@ -577,71 +594,22 @@ impl Session {
         replace: bool,
         cancel: &AtomicBool,
     ) -> Result<Vec<String>> {
-        if self.kind == Kind::Dng {
+        if self.decoder_identity.is_some() {
             return Err(Error(
                 X3F_ERR_UNSUPPORTED,
-                "DNG inputs cannot use Sigma DNG export".into(),
+                "DNG conversion requires a Sigma RAW source".into(),
             ));
         }
-        use x3f_core::ColorMode::{AsShot, Standard};
-        if !highlight_recovery && opcodes.is_none_or(|dir| !dir.is_dir()) {
-            return Err(invalid(
-                "DNG export needs the opcodes folder for lens correction",
-            ));
-        }
-        let target = self.target(out)?;
-        exists(&target, replace)?;
-        let mut options = x3f_core::ProcessOptions {
-            color_encoding: x3f_core::ColorEncoding::Srgb,
-            denoise_intensity: 10,
-            denoise_options: Default::default(),
-            compress: false,
-            dng_highlight_recovery: highlight_recovery,
-            color_mode: Some(AsShot),
-            opcodes_dir: (!highlight_recovery).then(|| opcodes.unwrap().to_owned()),
-            x3i_source: X3iSource::MiddleExposure,
-            ..Default::default()
-        };
-        // Frame 0 holds the camera metadata of an X3I.
-        let modes = match self.kind {
-            Kind::Dng => return Err(invalid("DNG conversion requires a Sigma source")),
-            Kind::X3f => x3f_core::Reader::open(&self.path),
-            Kind::X3i => x3f_core::X3iContainer::open(&self.path).and_then(|c| c.open_frame(0)),
-        }
-        .and_then(|mut reader| reader.available_color_modes());
-        if !modes.is_ok_and(|modes| modes.contains(&Standard)) {
-            // As shot is the DNG default, so no Color Modes is not a warning.
-            options.color_mode = None;
-        }
-        let mut warnings = Vec::new();
-        publish(&target, replace, cancel, |temp| {
-            let report = loop {
-                match x3f_core::convert_file(
-                    &self.path,
-                    temp,
-                    x3f_core::OutputFormat::Dng,
-                    &options,
-                    cancel,
-                    |_| (),
-                ) {
-                    // Core reports an unusable mode as invalid data.
-                    Err(x3f_core::Error::InvalidData(error)) if options.color_mode.is_some() => {
-                        let used = (options.color_mode != Some(Standard)).then_some(Standard);
-                        warnings.push(match used {
-                            Some(_) => {
-                                format!("Used the Standard color mode instead of as shot: {error}")
-                            }
-                            None => format!("Exported without a color mode: {error}"),
-                        });
-                        options.color_mode = used;
-                    }
-                    result => break result?,
-                }
-            };
-            warnings.extend(report.warnings);
-            Ok(())
-        })?;
-        Ok(warnings)
+        conversion::convert(
+            &self.path,
+            out,
+            x3f_core::OutputFormat::Dng,
+            false,
+            highlight_recovery,
+            opcodes,
+            replace,
+            cancel,
+        )
     }
 }
 
@@ -653,44 +621,108 @@ fn exists(target: &Path, replace: bool) -> Result<()> {
     Ok(())
 }
 
-/// Writes through `write` to a temporary file next to `target`, syncs it,
-/// then moves it to `target`. Without `replace`, an existing target is kept.
-/// Removes the temporary file on error or cancel.
+/// The canonical output path. Fails for the source RAW, also through
+/// another name.
+fn export_target(source_path: &Path, out: &Path) -> Result<PathBuf> {
+    let name = out
+        .file_name()
+        .ok_or_else(|| invalid("Output path has no file name"))?;
+    let dir = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .ok_or_else(|| invalid("Output path needs a directory"))?
+        .canonicalize()?;
+    let target = dir.join(name);
+    let source = fs::metadata(source_path)?;
+    let same_file = |m: &fs::Metadata| {
+        use std::os::unix::fs::MetadataExt;
+        m.dev() == source.dev() && m.ino() == source.ino()
+    };
+    if target == source_path.canonicalize()? || fs::metadata(&target).is_ok_and(|m| same_file(&m)) {
+        return Err(invalid("Output cannot replace the source file"));
+    }
+    Ok(target)
+}
+
+/// A private directory lets path-based writers create their file exclusively.
+struct Partial(PathBuf);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("output"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 fn publish(
     target: &Path,
     replace: bool,
     cancel: &AtomicBool,
     write: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let name = target.file_name().expect("target has a name");
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(".{}.partial", std::process::id()));
-    let temp = target.with_file_name(temp_name);
-    let _ = fs::remove_file(&temp);
-    let written = (|| {
-        write(&temp)?;
-        fs::File::open(&temp)?.sync_all()?;
-        check(cancel)?;
-        if replace {
-            fs::rename(&temp, target)?;
-        } else {
-            // A hard link fails when the target exists, so a file made since
-            // the first check is kept.
-            fs::hard_link(&temp, target).map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    Error(X3F_ERR_EXISTS, "Export file exists".into())
+    let tmp = cfg!(target_os = "ios").then(std::env::temp_dir);
+    publish_staged(target, replace, cancel, tmp.as_deref(), write)
+}
+
+fn staging_dir(parent: &Path, tmp: Option<&Path>) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if let Some(tmp) = tmp {
+        // Never turn EXDEV into a non-atomic copy for an external destination.
+        if fs::metadata(tmp)?.dev() == fs::metadata(parent)?.dev() {
+            let private = tmp.join("X3FusePublish-v1");
+            match fs::DirBuilder::new().mode(0o700).create(&private) {
+                Ok(()) => (),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(&private)?.is_dir() =>
+                {
+                    ()
                 }
-                _ => e.into(),
-            })?;
-            fs::remove_file(&temp)?;
+                Err(e) => return Err(e.into()),
+            }
+            return Ok(private);
         }
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
     }
-    written
+    Ok(parent.to_owned())
+}
+
+fn publish_staged(
+    target: &Path,
+    replace: bool,
+    cancel: &AtomicBool,
+    tmp: Option<&Path>,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let directory = staging_dir(target.parent().expect("canonical export target"), tmp)?;
+    let partial = loop {
+        check(cancel)?;
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".x3fuse-{}-{n}.partial", std::process::id()));
+        if path == target {
+            continue;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => break Partial(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let temp = partial.0.join("output");
+    write(&temp)?;
+    fs::File::open(&temp)?.sync_all()?;
+    check(cancel)?;
+    if replace {
+        fs::rename(&temp, target)?;
+    } else {
+        fs::hard_link(&temp, target).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => Error(X3F_ERR_EXISTS, "Export file exists".into()),
+            _ => e.into(),
+        })?;
+    }
+    Ok(())
 }
 
 // C boundary.

@@ -64,6 +64,9 @@ struct CurveEditor: View {
             .navigationTitle("Curves")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    DraftPreviewButton(model: model, sourceID: sourceID, apply: draft.apply(to:))
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }.accessibilityIdentifier("curve.cancel")
                 }
@@ -71,11 +74,12 @@ struct CurveEditor: View {
                     Button("Apply") {
                         if model.selectedID == sourceID { model.changeSettings { draft.apply(to: &$0) } }
                         dismiss()
-                    }.accessibilityIdentifier("curve.apply")
+                    }.disabled(model.selectedSaveError != nil).accessibilityIdentifier("curve.apply")
                 }
             }
             .onChange(of: channel) { _, _ in selected = 0 }
         }
+        .studioDraftSheet()
     }
 
     private var graph: some View {
@@ -147,7 +151,7 @@ struct DetailControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if model.selectedAsset?.isDNG != true {
+            if model.selectedAsset?.isSigmaRAW == true {
                 Text(model.isPreparingNoise ? "Applying noise reduction…" : "Noise reduction updates when you release a slider.")
                     .font(.caption).foregroundStyle(.secondary)
                 slider("Denoise intensity", value: $draft.value.intensity, range: 0...10, step: 1)
@@ -162,8 +166,8 @@ struct DetailControls: View {
             }
             VStack(alignment: .leading) {
                 Text("Sharpen: \(Int(model.settings["sharpen"]))")
-                Slider(value: Binding(get: { model.settings["sharpen"] }, set: { value in model.changeSettings { $0["sharpen"] = value } }), in: 0...100, step: 1)
-                    .accessibilityLabel("Sharpen")
+                Slider(value: Binding(get: { model.settings["sharpen"] }, set: { value in model.changeSettings { $0["sharpen"] = value } }), in: 0...100, step: 1, onEditingChanged: model.groupSliderEdits)
+                    .accessibilityLabel("Sharpen").accessibilityValue(model.settings["sharpen"].formatted())
             }
         }
         .onChange(of: model.settings) { _, recipe in

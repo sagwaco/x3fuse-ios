@@ -5,9 +5,8 @@ final class FilmSmokeTests: XCTestCase {
     func testFilmDraftCancelApplyAndPersistence() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launch()
-        openEditor(app)
-        let editorScroll = app.scrollViews.firstMatch
+        app.launchStudioAsset("DP0Q0010.X3F", tool: "looks")
+        let editorScroll = app.scrollViews["editor.inspector"]
         let enabled = app.switches["editor.filmEnabled"].firstMatch
         reveal(enabled, in: editorScroll)
         waitUntilEnabled(enabled)
@@ -21,8 +20,17 @@ final class FilmSmokeTests: XCTestCase {
         reveal(exposure, in: form)
         let original = number(exposure)
         exposure.adjust(toNormalizedSliderPosition: original > 0 ? 0.25 : 0.75)
-        XCTAssertNotEqual(number(exposure), original)
+        let editedExposure = number(exposure)
+        XCTAssertNotEqual(editedExposure, original)
         capture("Film exposure draft", app)
+        let preview = app.buttons["draft.preview"]
+        waitUntilEnabled(preview)
+        preview.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["draft.pixels"].firstMatch.waitForExistence(timeout: 90))
+        capture("Unsaved film preview", app)
+        app.buttons["draft.back"].tap()
+        reveal(exposure, in: form)
+        XCTAssertEqual(number(exposure), editedExposure, accuracy: 0.001, "Viewing a preview must keep the draft.")
         app.buttons["film.cancel"].tap()
         advanced.tap()
         XCTAssertTrue(exposure.waitForExistence(timeout: 10))
@@ -70,9 +78,8 @@ final class FilmSmokeTests: XCTestCase {
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
         app.terminate()
-        app.launch()
-        openEditor(app)
-        reveal(advanced, in: app.scrollViews.firstMatch)
+        app.launchStudioAsset("DP0Q0010.X3F", tool: "looks")
+        reveal(advanced, in: app.scrollViews["editor.inspector"])
         waitUntilEnabled(advanced)
         advanced.tap()
         XCTAssertTrue(exposure.waitForExistence(timeout: 10))
@@ -96,14 +103,6 @@ final class FilmSmokeTests: XCTestCase {
         Double(element.value as? String ?? "") ?? .nan
     }
 
-    private func openEditor(_ app: XCUIApplication) {
-        if !app.buttons["editor.hsl"].waitForExistence(timeout: 5) {
-            let fixture = app.cells.containing(.staticText, identifier: "DP0Q0010.X3F").firstMatch
-            XCTAssertTrue(fixture.waitForExistence(timeout: 10), "Seed this simulator with a copied Quattro RAW.")
-            fixture.tap()
-        }
-        XCTAssertTrue(app.buttons["editor.hsl"].waitForExistence(timeout: 60))
-    }
 
     private func reveal(_ element: XCUIElement, in scroll: XCUIElement) {
         if element.isHittable { return }

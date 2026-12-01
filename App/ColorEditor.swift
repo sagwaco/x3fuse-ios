@@ -47,15 +47,19 @@ struct HSLEditor: View {
             }.accessibilityIdentifier("hsl.scroll")
             .navigationTitle("HSL").navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    DraftPreviewButton(model: model, sourceID: sourceID, apply: draft.apply(to:))
+                }
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.accessibilityIdentifier("hsl.cancel") }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Apply") {
                         if model.selectedID == sourceID { model.changeSettings { draft.apply(to: &$0) } }
                         dismiss()
-                    }.accessibilityIdentifier("hsl.apply")
+                    }.disabled(model.selectedSaveError != nil).accessibilityIdentifier("hsl.apply")
                 }
             }
         }
+        .studioDraftSheet()
     }
 }
 
@@ -100,15 +104,19 @@ struct GradingEditor: View {
             }.accessibilityIdentifier("grading.scroll")
             .navigationTitle("Color grading").navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    DraftPreviewButton(model: model, sourceID: sourceID, apply: draft.apply(to:))
+                }
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.accessibilityIdentifier("grading.cancel") }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Apply") {
                         if model.selectedID == sourceID { model.changeSettings { draft.apply(to: &$0) } }
                         dismiss()
-                    }.accessibilityIdentifier("grading.apply")
+                    }.disabled(model.selectedSaveError != nil).accessibilityIdentifier("grading.apply")
                 }
             }
         }
+        .studioDraftSheet()
     }
 
     private var wheelView: some View {

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import os
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -8,12 +9,15 @@ final class AppModel: ObservableObject {
     @Published var settings = EditSettings()
     @Published var frame: PixelFrame?
     @Published var isRendering = false
-    @Published var isImporting = false
+    @Published private(set) var isImporting = false
+    @Published private(set) var importProgress = ""
+    private var importTask: Task<Void, Never>?
+    private var incomingDocuments: [URL] = []
     @Published var isExporting = false
     @Published var isBenchmarking = false
     @Published var message: String?
     @Published var exportURL: URL?
-    @Published var status = "Import an X3F, X3I, or DNG image to begin."
+    @Published var status = ""
     @Published var asShotTemperature = 6500.0
     @Published private(set) var imageInfo: ImageInfo?
     @Published private(set) var currentEdits: NativeEdits?
@@ -24,6 +28,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var isPreparingNoise = false
     private var preparedNoise: DenoiseSettings?
     private var renderingNoise: DenoiseSettings?
+    let batchExport = BatchExportController()
+    var canWorkInForeground: Bool { active }
+    @Published private var history = EditHistory()
+    var canUndo: Bool { canEdit && history.canUndo }
+    var canRedo: Bool { canEdit && history.canRedo }
+    private var canEdit: Bool {
+        currentEdits != nil && selectedSaveError == nil && !selectionLoading && !isImporting && !isExporting && !isTransferringRecipe && !isBenchmarking
+    }
     private var selectionRevision: UInt64 = 0
     private var disabledFilm: [String: JSONValue]?
     private var benchmarkCancellationEvents: [String] = []
@@ -35,9 +47,12 @@ final class AppModel: ObservableObject {
     private var active = true
     private var loaded = false
     @Published private(set) var selectionLoading = false
+    @Published private var recoverableOpenFailure = false
+    var canRecoverCopy: Bool { recoverableOpenFailure || selectedSaveError != nil }
+    var selectedSaveError: String? { selectedID.flatMap { saveErrors[$0] } }
     private var saveTask: Task<Void, Never>?
     private let edits = EditSaveQueue()
-    private var saveErrors = Set<UUID>()
+    @Published private var saveErrors: [UUID: String] = [:]
 
     init(library: AssetLibrary = AssetLibrary(), worker: any ImageEngine = EngineWorker()) {
         self.library = library
@@ -50,18 +65,20 @@ final class AppModel: ObservableObject {
         guard !loaded else { return }
         loaded = true
         do {
-            assets = try await library.list()
+            let stored = try await library.list()
+            let known = Set(assets.map(\.id))
+            assets.append(contentsOf: stored.filter { !known.contains($0.id) })
             try await library.prepareDocuments()
             if ProcessInfo.processInfo.arguments.contains("--benchmark") {
                 await runBenchmark()
-            } else if let first = assets.first {
-                select(first.id)
             }
         } catch { message = error.localizedDescription }
     }
 
     func select(_ id: UUID?) {
-        guard selectedID != id || frame == nil else { return }
+        guard !isExporting, !isTransferringRecipe, !isBenchmarking,
+              selectedID != id || frame == nil else { return }
+        if selectedID != id { history = EditHistory() }
         flushEdits()
         selectedID = id
         selectionRevision &+= 1
@@ -71,38 +88,44 @@ final class AppModel: ObservableObject {
         settings = EditSettings()
         imageInfo = nil
         currentEdits = nil
+        recoverableOpenFailure = false
         disabledFilm = nil
         preparedNoise = nil
         requests.cancel()
         worker.cancel()
-        guard let asset = selectedAsset else { return }
+        guard let asset = selectedAsset else {
+            selectionLoading = false
+            worker.releaseSession()
+            return
+        }
         selectionLoading = true
         status = "Opening \(asset.name)…"
         Task {
             defer { if selectionRevision == selection { selectionLoading = false } }
+            var recoverable = false
             do {
                 await savePendingEdits()
-                let loaded = try await library.loadEdits(asset)
-                let metadata = try await worker.prepare(asset: asset)
-                var document: RecipeDocument
-                switch loaded.content {
-                case .empty:
-                    document = RecipeDocument(version: metadata.decoderIdentity == nil ? 2 : 3,
-                        sourceRevision: metadata.sourceRevision, recipe: metadata.defaultRecipe, decoderIdentity: metadata.decoderIdentity)
-                case .legacy(let legacy):
-                    guard metadata.decoderIdentity == nil else { throw EditStorageError("Legacy DNG edits cannot be opened by Apple RAW. The file was kept unchanged.") }
-                    document = RecipeDocument(sourceRevision: metadata.sourceRevision, recipe: legacy.applying(to: metadata.defaultRecipe))
-                case .current(let saved):
-                    try saved.validateDecoder(metadata.decoderIdentity)
-                    document = saved.document
+                guard selectionRevision == selection else { return }
+                guard edits.pending[asset.id] == nil else {
+                    recoverable = true
+                    throw EditStorageError("There are unsaved edits in conflict with the stored recipe. Neither has been replaced.")
                 }
-                document = edits.pending[asset.id]?.1.document ?? document
+                let loaded: LoadedEdits
+                do { loaded = try await library.loadEdits(asset) }
+                catch { recoverable = true; throw error }
+                let metadata = try await worker.prepare(asset: asset)
+                guard selectionRevision == selection else { return }
+                recoverable = loaded.data != nil
+                var document = try loaded.document(for: metadata)
                 document.recipe = try await worker.normalize(document.recipe)
                 let validated = try await worker.validateDocument(asset: asset, json: document.json, previous: nil)
-                guard selectionRevision == selection, selectedID == asset.id else { return }
+                guard selectionRevision == selection, selectedID == asset.id, edits.pending[asset.id] == nil else { return }
                 let snapshot = NativeEdits(assetID: asset.id, renderVersion: metadata.renderVersion, document: validated,
                                            decoderIdentity: metadata.decoderIdentity)
-                try await library.acceptEdits(snapshot, asset: asset, replacing: loaded.data, persist: loaded.data != nil)
+                // Only a successful legacy migration writes on open. Viewing a current recipe must not rewrite it.
+                let migrating: Bool
+                if case .legacy = loaded.content { migrating = true } else { migrating = false }
+                try await library.acceptEdits(snapshot, asset: asset, replacing: loaded.data, persist: migrating)
                 guard selectionRevision == selection else { return }
                 imageInfo = metadata
                 preparedNoise = DenoiseSettings(recipe: metadata.defaultRecipe)
@@ -112,19 +135,94 @@ final class AppModel: ObservableObject {
                 selectionLoading = false
                 requestPreview()
             } catch is CancellationError {
+                guard selectionRevision == selection else { return }
                 status = "Opening paused. Tap Reload to continue."
             } catch {
                 guard selectionRevision == selection else { return }
-                status = "Could not open the saved recipe. Existing edits are unchanged."
+                recoverableOpenFailure = recoverable
+                status = "Could not open this image. The original and saved edits are unchanged."
                 message = error.localizedDescription
             }
         }
     }
 
+    static func canPrepare(_ recipe: EditSettings, required: UInt64?, available: UInt64) -> Bool {
+        guard recipe.fields["x3iSource"] == .string("merge") else { return true }
+        return required.map { available >= $0 } ?? false
+    }
+
+    func recoverAsNewCopy() {
+        guard canRecoverCopy, let asset = selectedAsset else { return }
+        runImport {
+            let pending = self.edits.pending[asset.id]?.1
+            let copy = try await self.library.duplicateOriginal(asset)
+            self.assets.insert(copy, at: 0)
+            if let pending {
+                do {
+                    var document = pending.document
+                    document.recipe = try await self.worker.normalize(document.recipe)
+                    document = try await self.worker.validateDocument(asset: copy, json: document.json, previous: nil)
+                    let recovered = NativeEdits(assetID: copy.id, renderVersion: pending.renderVersion,
+                                                document: document, decoderIdentity: pending.decoderIdentity)
+                    try await self.library.acceptEdits(recovered, asset: copy, replacing: nil)
+                } catch {
+                    throw EditStorageError("The original was copied, but its pending edits could not be recovered. They remain in memory. \(error.localizedDescription)")
+                }
+                if self.edits.pending[asset.id]?.1 == pending {
+                    self.edits.pending[asset.id] = nil
+                    self.saveErrors[asset.id] = nil
+                }
+            }
+            self.select(copy.id)
+        }
+    }
+
+    func hasPendingEdits(for id: UUID) -> Bool { edits.saving || edits.pending[id] != nil }
+
+    func retrySave() {
+        guard let id = selectedID, saveErrors[id] != nil else { return }
+        Task {
+            await savePendingEdits()
+            if id == selectedID, saveErrors[id] == nil, currentEdits == nil { select(id) }
+        }
+    }
+
+    func discardUnsavedEdits() {
+        guard let id = selectedID, saveErrors[id] != nil, !isImporting else { return }
+        guard !edits.saving else { message = "Wait for the current save to finish, then try again."; return }
+        edits.pending[id] = nil
+        saveErrors[id] = nil
+        history = EditHistory()
+        frame = nil
+        select(id)
+    }
+
     func changeSettings(_ update: (inout EditSettings) -> Void) {
-        guard let asset = selectedAsset, !selectionLoading, var snapshot = currentEdits else { return }
-        update(&settings)
-        snapshot.document.setRecipe(settings)
+        guard canEdit else { return }
+        var changed = settings
+        update(&changed)
+        guard changed.fields != settings.fields else { return }
+        history.record(settings)
+        applySettings(changed)
+    }
+
+    func groupSliderEdits(_ editing: Bool) { history.groupSliderEdits(editing) }
+
+    func undoEdit() {
+        guard canUndo, let previous = history.undo(current: settings) else { return }
+        applySettings(previous)
+    }
+
+    func redoEdit() {
+        guard canRedo, let next = history.redo(current: settings) else { return }
+        applySettings(next)
+    }
+
+    private func applySettings(_ value: EditSettings) {
+        guard let asset = selectedAsset, var snapshot = currentEdits else { return }
+        if settings.fields["x3iSource"] != value.fields["x3iSource"] { worker.cancel() }
+        settings = value
+        snapshot.document.setRecipe(value)
         currentEdits = snapshot
         edits.pending[asset.id] = (asset, snapshot)
         saveTask?.cancel()
@@ -146,7 +244,7 @@ final class AppModel: ObservableObject {
             status = "Paused while the app is inactive."
         } else {
             worker.setActive(true)
-            if !isBenchmarking {
+            if !isBenchmarking && !isExporting && !isTransferringRecipe {
                 if currentEdits == nil, selectedID != nil { select(selectedID) }
                 else { requestPreview() }
             }
@@ -154,6 +252,8 @@ final class AppModel: ObservableObject {
     }
 
     func enterBackground() {
+        batchExport.cancel()
+        cancelImport()
         if isBenchmarking { benchmarkCancellationEvents.append("background") }
         setActive(false)
         flushEdits()
@@ -162,6 +262,7 @@ final class AppModel: ObservableObject {
     }
 
     func memoryWarning() {
+        batchExport.cancel()
         if isBenchmarking { benchmarkCancellationEvents.append("memoryWarning") }
         requests.cancel()
         worker.releaseSession()
@@ -171,6 +272,12 @@ final class AppModel: ObservableObject {
 
     func requestPreview() {
         guard let asset = selectedAsset, !selectionLoading, currentEdits != nil else { return }
+        if frame == nil, settings.fields["x3iSource"] == .string("merge"),
+           !Self.canPrepare(settings, required: imageInfo?.sfdRequiredBytes, available: UInt64(os_proc_available_memory())) {
+            requests.cancel()
+            status = "The SFD merge needs more memory. Choose Use middle exposure to edit."
+            return
+        }
         requests.submit((asset, settings))
         guard active, !isExporting, !isBenchmarking, !isTransferringRecipe, !isCropping else { return }
         guard !pumping else { return }
@@ -199,53 +306,140 @@ final class AppModel: ObservableObject {
                 continue
             } catch {
                 guard active, requests.revision == revision, selectedID == request.0.id else { continue }
-                status = "Could not render this image."
-                message = error.localizedDescription
+                if request.1.fields["x3iSource"] == .string("merge"),
+                   !Self.canPrepare(request.1, required: imageInfo?.sfdRequiredBytes, available: UInt64(os_proc_available_memory())) {
+                    frame = nil
+                    status = error.localizedDescription
+                } else {
+                    status = "Could not render this image."
+                    message = error.localizedDescription
+                }
             }
         }
+    }
+
+    func openDocument(_ url: URL) {
+        guard ImageSourceTypes.supports(url) else {
+            message = "This file format is not supported."
+            return
+        }
+        guard !isExporting, !isTransferringRecipe, !isBenchmarking else {
+            message = "Finish the current operation, then open the image again."
+            return
+        }
+        incomingDocuments.append(url)
+        importIncomingDocuments()
+    }
+
+    private func importIncomingDocuments() {
+        guard !isImporting, !incomingDocuments.isEmpty else { return }
+        let urls = incomingDocuments
+        incomingDocuments.removeAll()
+        importFiles(urls)
     }
 
     func importFiles(_ urls: [URL]) {
-        guard !isImporting else { return }
+        importItems(urls, name: { $0.lastPathComponent }, copy: { try await $1.importFile($0) })
+    }
+
+    func importItems<Item>(_ items: [Item], name: @escaping (Item) -> String,
+                           copy: @escaping (Item, AssetLibrary) async throws -> ImportedAsset) {
+        guard !items.isEmpty else { return }
+        runImport { await self.copyImportItems(items, name: name, copy: copy) }
+    }
+
+    func runImport(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard !isImporting, !isExporting, !isTransferringRecipe, !isBenchmarking else { return }
         isImporting = true
-        Task {
-            defer { isImporting = false }
-            var first: UUID?
-            var failures: [String] = []
-            for url in urls {
-                do {
-                    let interval = AppMetrics.signposter.beginInterval("Import")
-                    defer { AppMetrics.signposter.endInterval("Import", interval) }
-                    let asset = try await library.importFile(url)
-                    assets.insert(asset, at: 0)
-                    first = first ?? asset.id
-                } catch { failures.append("\(url.lastPathComponent): \(error.localizedDescription)") }
+        importProgress = "Preparing import…"
+        importTask = Task {
+            defer {
+                isImporting = false
+                importProgress = ""
+                importTask = nil
+                importIncomingDocuments()
             }
-            if let first { select(first) }
-            if !failures.isEmpty { message = failures.joined(separator: "\n") }
+            do { try await operation() }
+            catch is CancellationError { }
+            catch { message = error.localizedDescription }
         }
     }
 
+    func copyImportItems<Item>(_ items: [Item], name: @escaping (Item) -> String,
+                               copy: @escaping (Item, AssetLibrary) async throws -> ImportedAsset) async {
+        var first: UUID?
+        var failures: [String] = []
+        var failureCount = 0
+        var known = Set(assets.map(\.id))
+        for (offset, item) in items.enumerated() {
+            guard !Task.isCancelled else { break }
+            importProgress = "Importing \(offset + 1) of \(items.count)"
+            do {
+                let interval = AppMetrics.signposter.beginInterval("Import")
+                defer { AppMetrics.signposter.endInterval("Import", interval) }
+                let asset = try await copy(item, library)
+                // The initial library list may have arrived while a Photos original was resolving.
+                if known.count != assets.count { known = Set(assets.map(\.id)) }
+                if known.insert(asset.id).inserted { assets.insert(asset, at: 0) }
+                first = first ?? asset.id
+            } catch is CancellationError { break }
+            catch {
+                failureCount += 1
+                if failures.count < 5 { failures.append("\(name(item)): \(error.localizedDescription)") }
+            }
+        }
+        if let first, !Task.isCancelled { select(first) }
+        if failureCount > failures.count { failures.append("And \(failureCount - failures.count) more.") }
+        if !failures.isEmpty { message = failures.joined(separator: "\n") }
+    }
+
+    func cancelImport() {
+        incomingDocuments.removeAll()
+        importTask?.cancel()
+    }
+
+    func prepareForBatchExport() async -> Set<UUID> {
+        requests.cancel()
+        worker.cancel()
+        saveTask?.cancel()
+        await savePendingEdits()
+        return Set(edits.pending.keys)
+    }
+
     func export(_ format: ExportFormat = .jpeg) {
-        guard let asset = selectedAsset, currentEdits != nil, !isExporting, active else { return }
+        exportResult(format.title) { asset, recipe in
+            try await self.worker.export(asset: asset, settings: recipe, format: format)
+        }
+    }
+
+    func exportPreviewJPEG() {
+        guard let info = imageInfo, info.isProxy, !info.canExportFullResolution else { return }
+        exportResult("preview JPEG") { asset, recipe in
+            try await self.worker.exportPreview(asset: asset, settings: recipe, source: info)
+        }
+    }
+
+    private func exportResult(_ title: String, work: @escaping (ImportedAsset, EditSettings) async throws -> ExportResult) {
+        guard let asset = selectedAsset, canEdit, !isImporting, active else { return }
         let snapshot = settings
         flushEdits()
         requests.cancel()
         worker.cancel()
         isExporting = true
         exportURL = nil
-        status = "Exporting \(format.title)…"
+        status = "Exporting \(title)…"
         Task {
             do {
-                let result = try await worker.export(asset: asset, settings: snapshot, format: format)
+                let result = try await work(asset, snapshot)
                 exportURL = result.url
-                status = "Saved \(format.title) to Documents/Exports."
+                status = "Saved \(title) to Documents/Exports."
                 if !result.warnings.isEmpty { message = result.warnings.joined(separator: "\n") }
             } catch is CancellationError {
                 status = "Export cancelled."
             } catch { message = error.localizedDescription; status = "Export failed." }
             isExporting = false
             if active { requestPreview() }
+            else { worker.setActive(false) }
         }
     }
 
@@ -288,7 +482,7 @@ final class AppModel: ObservableObject {
     }
 
     func applyDenoise(_ noise: DenoiseSettings) {
-        guard selectedAsset?.isDNG != true else { return }
+        guard selectedAsset?.isSigmaRAW == true else { return }
         if isPreparingNoise, renderingNoise != noise { worker.cancel() }
         changeSettings { noise.apply(to: &$0) }
     }
@@ -311,7 +505,7 @@ final class AppModel: ObservableObject {
             disabledFilm = settings.film
             changeSettings {
                 $0.film = nil
-                if selectedAsset?.isDNG == true { $0.fields["monochrome"] = .null }
+                if selectedAsset?.isSigmaRAW == false { $0.fields["monochrome"] = .null }
             }
         }
     }
@@ -322,7 +516,7 @@ final class AppModel: ObservableObject {
     }
 
     func selectCameraProfile(_ id: String) {
-        guard selectedAsset?.isDNG != true else { return }
+        guard selectedAsset?.isSigmaRAW == true else { return }
         guard imageInfo?.cameraProfiles.contains(where: { $0.id == id }) == true else { return }
         applyLook(id)
     }
@@ -338,12 +532,12 @@ final class AppModel: ObservableObject {
         Task {
             defer { isApplyingLook = false }
             do {
-                if let source, source.isDNG, var document = sourceDocument {
+                if let source, !source.isSigmaRAW, var document = sourceDocument {
                     document.recipe = try await worker.normalize(original)
                     _ = try await worker.validateDocument(asset: source, json: document.json, previous: nil)
                 }
                 let applied = try await worker.applyLook(id, to: original)
-                if let source, source.isDNG, var document = sourceDocument {
+                if let source, !source.isSigmaRAW, var document = sourceDocument {
                     document.recipe = applied
                     _ = try await worker.validateDocument(asset: source, json: document.json, previous: nil)
                 }
@@ -357,8 +551,8 @@ final class AppModel: ObservableObject {
     }
 
     func importSidecar(_ url: URL) {
-        guard let asset = selectedAsset, let snapshot = currentEdits, !isTransferringRecipe else { return }
-        guard !asset.isDNG else { message = "Apple RAW DNG recipes cannot be exchanged with desktop decoders."; return }
+        guard let asset = selectedAsset, let snapshot = currentEdits, canEdit, !isImporting else { return }
+        guard asset.isSigmaRAW else { message = "Desktop sidecars require a Sigma RAW original."; return }
         requests.cancel()
         worker.cancel()
         isTransferringRecipe = true
@@ -367,12 +561,17 @@ final class AppModel: ObservableObject {
             defer { isTransferringRecipe = false; if active { requestPreview() } }
             do {
                 await savePendingEdits()
+                guard edits.pending[asset.id] == nil else { throw EditStorageError("The current edits could not be saved.") }
                 let json = try await library.readSidecar(url)
                 let validated = try await worker.validateDocument(asset: asset, json: json, previous: nil)
+                guard Self.canPrepare(validated.recipe, required: imageInfo?.sfdRequiredBytes, available: UInt64(os_proc_available_memory())) else {
+                    throw EditStorageError("There is not enough available app memory for this sidecar’s SFD merge.")
+                }
                 let document = try snapshot.document.replacing(with: validated)
                 guard selectedID == asset.id else { return }
                 let imported = NativeEdits(assetID: asset.id, renderVersion: snapshot.renderVersion, document: document)
                 try await library.saveEdits(imported, asset: asset)
+                history.record(settings)
                 currentEdits = imported
                 settings = document.recipe
                 disabledFilm = nil
@@ -386,7 +585,7 @@ final class AppModel: ObservableObject {
 
     func exportSidecar() {
         guard let asset = selectedAsset, let snapshot = currentEdits, !isTransferringRecipe else { return }
-        guard !asset.isDNG else { message = "Apple RAW DNG recipes cannot be exchanged with desktop decoders."; return }
+        guard asset.isSigmaRAW else { message = "Desktop sidecars require a Sigma RAW original."; return }
         requests.cancel()
         worker.cancel()
         isTransferringRecipe = true
@@ -421,17 +620,18 @@ final class AppModel: ObservableObject {
         await edits.save(using: { pending, asset in
             var normalized = pending
             normalized.document.recipe = try await self.worker.normalize(pending.document.recipe)
-            if asset.isDNG {
+            if !asset.isSigmaRAW {
                 normalized.document = try await self.worker.validateDocument(asset: asset, json: normalized.document.json, previous: nil)
             }
             try await self.library.saveEdits(normalized, asset: asset)
+            if self.saveErrors[asset.id] != nil { self.saveErrors[asset.id] = nil }
         }, onError: { error, asset in self.showSaveError(error, asset: asset) })
     }
 
     private func showSaveError(_ error: Error, asset: ImportedAsset) {
-        if saveErrors.insert(asset.id).inserted {
-            message = "Edits for \(asset.name) could not be saved. Your current edits remain in memory. \(error.localizedDescription)"
-        }
+        let first = saveErrors[asset.id] == nil
+        saveErrors[asset.id] = error.localizedDescription
+        if first { message = "Edits for \(asset.name) could not be saved. Your current edits remain in memory. \(error.localizedDescription)" }
     }
 
     private func runBenchmark() async {

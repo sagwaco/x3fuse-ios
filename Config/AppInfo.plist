@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key><false/>
+        <key>UISceneConfigurations</key><dict/>
+    </dict>
+    <key>UIFileSharingEnabled</key><true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+    <key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key><true/>
+    <key>CFBundleDocumentTypes</key>
+    <array><dict>
+        <key>CFBundleTypeName</key><string>Photograph</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>Alternate</string>
+        <key>LSItemContentTypes</key>
+        <array><string>public.jpeg</string><string>public.heic</string><string>public.heif</string><string>public.png</string><string>public.tiff</string><string>public.camera-raw-image</string></array>
+    </dict></array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.sigmaphoto.photopro-x3f</string>
+            <key>UTTypeDescription</key><string>Sigma X3F RAW image</string>
+            <key>UTTypeConformsTo</key><array><string>public.camera-raw-image</string></array>
+            <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>x3f</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.sigmaphoto.photopro-x3i</string>
+            <key>UTTypeDescription</key><string>Sigma X3I exposure sequence</string>
+            <key>UTTypeConformsTo</key><array><string>public.camera-raw-image</string></array>
+            <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>x3i</string></array></dict>
+        </dict>
+    </array>
+</dict>
+</plist>

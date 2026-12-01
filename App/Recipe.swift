@@ -137,7 +137,7 @@ struct RecipeDocument: Codable, Equatable, Sendable {
         }
         var replacement = imported
         guard version == imported.version, decoderIdentity == imported.decoderIdentity else {
-            throw EditStorageError("The recipe uses a different RAW decoder. Existing edits are unchanged.")
+            throw EditStorageError("The recipe uses a different image decoder. Existing edits are unchanged.")
         }
         replacement.revision = previousRevision + 1
         replacement.updatedMs = max(UInt64(Date().timeIntervalSince1970 * 1000), previousTime + 1)
@@ -155,7 +155,7 @@ struct NativeEdits: Codable, Equatable, Sendable {
     func validateDecoder(_ expected: String?) throws {
         guard decoderIdentity == expected, document.decoderIdentity == expected,
               document.version == (expected == nil ? 2 : 3) else {
-            throw EditStorageError("Saved edits use a different RAW decoder. The file was kept unchanged.")
+            throw EditStorageError("Saved edits use a different image decoder. The file was kept unchanged.")
         }
     }
 }

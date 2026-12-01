@@ -5,18 +5,21 @@ final class DNGSmokeTests: XCTestCase {
     func testDNGEditingExportAndPersistence() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launch()
-        openEditor(app)
-        let exposure = app.sliders["Exposure"]
+        let fullSizeFixture = ProcessInfo.processInfo.environment["X3F_DNG_UI_FIXTURE"] ?? "accepted-linear-o1.dng"
+        app.launchStudioAsset(fullSizeFixture, tool: "light")
+        let exposure = app.sliders["editor.exposure"]
         reveal(exposure, app)
         waitEnabled(exposure)
         let original = exposure.value as? String
         exposure.adjust(toNormalizedSliderPosition: original?.hasPrefix("+") == true ? 0.4 : 0.6)
         let saved = exposure.value as? String
         XCTAssertNotEqual(saved, original)
-        let whiteBalance = app.switches["As-shot white balance"]
-        reveal(whiteBalance, app)
-        XCTAssertFalse(whiteBalance.isEnabled)
+        app.selectStudioTool("color")
+        let asShot = app.descendants(matching: .any)["editor.asShotOnly"].firstMatch
+        reveal(asShot, app)
+        XCTAssertTrue(asShot.exists)
+        XCTAssertFalse(app.switches["As-shot white balance"].exists)
+        app.selectStudioTool("looks")
         XCTAssertFalse(app.buttons["editor.cameraMatching"].exists)
         let film = app.switches["editor.filmEnabled"]
         reveal(film, app)
@@ -34,17 +37,17 @@ final class DNGSmokeTests: XCTestCase {
         XCTAssertFalse(app.buttons["Import sidecar…"].exists)
         XCTAssertFalse(app.buttons["Export sidecar"].exists)
         app.buttons["JPEG"].tap()
-        let share = app.buttons["Share exported file"]
+        let share = app.buttons["export.share"]
         XCTAssertTrue(share.waitForExistence(timeout: 90))
         XCTAssertFalse(app.alerts.firstMatch.exists)
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
         app.terminate()
-        app.launch()
-        openEditor(app)
+        app.launchStudioAsset(fullSizeFixture, tool: "light")
         reveal(exposure, app)
         waitEnabled(exposure)
         XCTAssertEqual(exposure.value as? String, saved)
+        app.selectStudioTool("looks")
         XCTAssertEqual(app.switches["editor.filmEnabled"].value as? String, "0")
         XCTAssertFalse(app.alerts.firstMatch.exists)
         let attachment = XCTAttachment(screenshot: app.screenshot())
@@ -56,9 +59,8 @@ final class DNGSmokeTests: XCTestCase {
     func testLargeDNGPreviewAndSavedEdits() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launch()
-        openEditor(app, name: "L1003185.DNG")
-        let exposure = app.sliders["Exposure"]
+        app.launchStudioAsset("L1003185.DNG", tool: "light")
+        let exposure = app.sliders["editor.exposure"]
         reveal(exposure, app)
         waitEnabled(exposure)
         XCTAssertFalse(app.alerts.firstMatch.exists)
@@ -74,12 +76,15 @@ final class DNGSmokeTests: XCTestCase {
         XCTAssertTrue(app.buttons["JPEG"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["JPEG"].isEnabled)
         XCTAssertFalse(app.buttons["16-bit TIFF (sRGB)"].isEnabled)
-        app.tap()
+        let preview = app.buttons["editor.exportPreview"]
+        XCTAssertTrue(preview.isEnabled)
+        preview.tap()
+        XCTAssertTrue(app.buttons["export.share"].waitForExistence(timeout: 90))
+        XCTAssertFalse(app.alerts.firstMatch.exists)
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
         app.terminate()
-        app.launch()
-        openEditor(app, name: "L1003185.DNG")
+        app.launchStudioAsset("L1003185.DNG", tool: "light")
         reveal(exposure, app)
         waitEnabled(exposure)
         XCTAssertEqual(exposure.value as? String, saved)
@@ -90,15 +95,6 @@ final class DNGSmokeTests: XCTestCase {
         add(attachment)
     }
 
-    private func openEditor(_ app: XCUIApplication, name: String = "accepted-linear-o1.dng") {
-        let cell = app.cells.containing(.staticText, identifier: name).firstMatch
-        if !cell.waitForExistence(timeout: 3), app.sliders["Exposure"].exists {
-            app.navigationBars.buttons.firstMatch.tap()
-        }
-        XCTAssertTrue(cell.waitForExistence(timeout: 10), "Seed a supported full-active-area DNG copy before this suite.")
-        cell.tap()
-        XCTAssertTrue(app.sliders["Exposure"].waitForExistence(timeout: 60))
-    }
 
     private func waitEnabled(_ element: XCUIElement) {
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"), object: element)], timeout: 60), .completed)
@@ -106,7 +102,7 @@ final class DNGSmokeTests: XCTestCase {
 
     private func reveal(_ element: XCUIElement, _ app: XCUIApplication) {
         if element.isHittable { return }
-        let scroll = app.scrollViews.firstMatch
+        let scroll = app.scrollViews["editor.inspector"]
         for _ in 0..<8 {
             scroll.swipeUp()
             if element.isHittable { return }

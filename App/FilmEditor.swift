@@ -81,6 +81,9 @@ struct FilmEditor: View {
             }.accessibilityIdentifier("film.scroll")
             .navigationTitle("Advanced film").navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    DraftPreviewButton(model: model, sourceID: sourceID, apply: draft.apply(to:)).disabled(!draft.isEnabled || model.settings.film == nil)
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }.accessibilityIdentifier("film.cancel")
                 }
@@ -88,10 +91,11 @@ struct FilmEditor: View {
                     Button("Apply") {
                         if model.selectedID == sourceID { model.changeSettings { draft.apply(to: &$0) } }
                         dismiss()
-                    }.disabled(!draft.isEnabled || model.settings.film == nil).accessibilityIdentifier("film.apply")
+                    }.disabled(!draft.isEnabled || model.settings.film == nil || model.selectedSaveError != nil).accessibilityIdentifier("film.apply")
                 }
             }
         }
+        .studioDraftSheet()
     }
 
     private var grainSection: some View {

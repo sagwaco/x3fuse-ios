@@ -1,4 +1,4 @@
-//! Validated input from the Apple RAW decoder. Metadata geometry is checked by Swift.
+//! Linear sRGB from Apple's decoders. Swift validates the source type and full-area geometry.
 use super::*;
 use serde::Deserialize;
 use std::io::{Seek, SeekFrom};
@@ -21,13 +21,37 @@ struct Metadata {
 }
 
 pub(crate) fn valid_identity(value: &str) -> bool {
-    value.starts_with("apple-raw-v1:")
-        && value.len() > 13
-        && value.len() <= 256
-        && value.bytes().all(|c| c.is_ascii_graphic())
-        && value[13..]
-            .split_once(':')
-            .is_some_and(|(os, decoder)| !os.trim().is_empty() && !decoder.trim().is_empty())
+    decoder_kind(value).is_some()
+}
+
+fn decoder_kind(value: &str) -> Option<Kind> {
+    if value.len() > 256 || !value.bytes().all(|c| c.is_ascii_graphic()) {
+        return None;
+    }
+    let (family, rest) = value.split_once(':')?;
+    if family == "apple-imageio-v1" {
+        return matches!(
+            rest,
+            "public.jpeg" | "public.png" | "public.tiff" | "public.heif" | "public.heic"
+        )
+        .then_some(Kind::Photo);
+    }
+    let (os, decoder) = rest.split_once(':')?;
+    if os.is_empty() || decoder.is_empty() {
+        return None;
+    }
+    match family {
+        "apple-raw-v1" => Some(Kind::Dng),
+        "apple-camera-raw-v1" => {
+            let (uti, version) = decoder.split_once(':')?;
+            (!uti.is_empty()
+                && uti != "com.adobe.raw-image"
+                && !version.is_empty()
+                && !version.ends_with(".dng"))
+            .then_some(Kind::CameraRaw)
+        }
+        _ => None,
+    }
 }
 
 // The pixels use RGB coordinates, so the camera matrix is identity. XYZ maps to
@@ -44,10 +68,43 @@ fn calibration() -> WhiteBalanceCalibration {
 }
 
 /// Check the TIFF signature and the IFD0 DNGVersion without decoding RAW data.
-fn check_dng(path: &Path) -> Result<()> {
+fn check_source_format(
+    path: &Path,
+    kind: Kind,
+    identity: &str,
+    original: (u32, u32),
+) -> Result<()> {
     let mut file = fs::File::open(path)?;
     let mut header = [0; 8];
     file.read_exact(&mut header)?;
+    let tiff = matches!(&header[..4], b"II\x2a\0" | b"MM\0\x2a");
+    let jpeg = header.starts_with(b"\xff\xd8\xff");
+    let png = &header == b"\x89PNG\r\n\x1a\n";
+    if kind != Kind::Dng {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let valid = match kind {
+            Kind::Photo => match identity.rsplit(':').next() {
+                Some("public.jpeg") => jpeg,
+                Some("public.png") => png,
+                Some("public.tiff") => tiff || matches!(&header[..4], b"II\x2b\0" | b"MM\0\x2b"),
+                Some("public.heic" | "public.heif") => &header[4..8] == b"ftyp",
+                _ => false,
+            },
+            // Swift proves the camera-specific UTI and obtains pixels only through CIRAWFilter.
+            Kind::CameraRaw => !jpeg && !png && !matches!(&header[..4], b"FOVb" | b"FOVi"),
+            _ => false,
+        };
+        if !valid || ext.is_empty() || matches!(ext.as_str(), "dng" | "x3f" | "x3i") {
+            return Err(invalid("Decoder does not match the source format"));
+        }
+        if !tiff {
+            return Ok(());
+        }
+    }
     let little = match &header[..4] {
         b"II\x2a\0" => true,
         b"MM\0\x2a" => false,
@@ -79,11 +136,33 @@ fn check_dng(path: &Path) -> Result<()> {
         return Err(invalid("Truncated DNG directory"));
     }
     let mut found = false;
+    let mut dimensions = (0, 0);
+    let mut not_full_photo = false;
     for _ in 0..count {
         let mut entry = [0; 12];
         file.read_exact(&mut entry)?;
-        if u16_at(entry[..2].try_into().unwrap()) == 50706 {
-            if found
+        let tag = u16_at(entry[..2].try_into().unwrap());
+        if kind == Kind::Photo
+            && matches!(tag, 254..=257 | 262)
+            && u32_at(entry[4..8].try_into().unwrap()) == 1
+        {
+            let value = match u16_at(entry[2..4].try_into().unwrap()) {
+                3 => u32::from(u16_at(entry[8..10].try_into().unwrap())),
+                4 => u32_at(entry[8..12].try_into().unwrap()),
+                _ => continue,
+            };
+            match tag {
+                256 => dimensions.0 = value,
+                257 => dimensions.1 = value,
+                254 if value & 1 != 0 => not_full_photo = true, // NewSubfileType: reduced image
+                255 if value == 2 => not_full_photo = true,     // legacy SubfileType
+                262 if matches!(value, 32803 | 34892) => not_full_photo = true, // CFA or LinearRaw
+                _ => (),
+            }
+        }
+        if tag == 50706 {
+            if kind != Kind::Dng
+                || found
                 || u16_at(entry[2..4].try_into().unwrap()) != 1
                 || u32_at(entry[4..8].try_into().unwrap()) != 4
                 || entry[8] != 1
@@ -94,7 +173,13 @@ fn check_dng(path: &Path) -> Result<()> {
             found = true;
         }
     }
-    if !found {
+    // ImageIO omits SubfileType from its properties. Do not label a reduced IFD0 as the original.
+    if not_full_photo && dimensions == original {
+        return Err(invalid(
+            "The selected TIFF image is a preview or sensor plane, not a full photo",
+        ));
+    }
+    if kind == Kind::Dng && !found {
         return Err(invalid("Source has no DNGVersion"));
     }
     Ok(())
@@ -144,13 +229,14 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
             }
             _ => return Err(invalid("Invalid Apple RAW original dimensions")),
         };
+        let kind = decoder_kind(&m.decoder_identity)
+            .ok_or_else(|| invalid("Unknown image decoder identity"))?;
         if m.width == 0
             || m.height == 0
             || !(1..=8).contains(&m.orientation)
             || !m.baseline_exposure.is_finite()
             || !m.as_shot_temperature.is_finite()
             || m.as_shot_temperature <= 0.
-            || !valid_identity(&m.decoder_identity)
             || m.source_revision.len() != 64
             || !m
                 .source_revision
@@ -170,7 +256,7 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
             return Err(invalid("Apple RAW source must be a regular file"));
         }
         let stamp = Stamp::read(path)?;
-        check_dng(path)?;
+        check_source_format(path, kind, &m.decoder_identity, original)?;
         if sha256(path, cancel)? != m.source_revision || Stamp::read(path)? != stamp {
             return Err(Error(
                 X3F_ERR_CONFLICT,
@@ -229,7 +315,8 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
         let logical_dimensions = (original != (m.width, m.height)).then_some(original);
         let session = Session {
             path: path.into(),
-            kind: Kind::Dng,
+            sfd_required_bytes: None,
+            kind,
             revision: m.source_revision,
             profiles: Default::default(),
             prepared_key: scene_key(&default),
@@ -457,6 +544,92 @@ mod tests {
         meta["originalHeight"] = json!(2);
         let full = f.open(&rgba(), meta).unwrap();
         assert!(full.check_full_resolution().is_ok());
+    }
+
+    #[test]
+    fn reduced_tiff_primary_is_not_a_full_photo() {
+        let mut f = Fixture::new("reduced-ifd");
+        let tif = f.0.with_extension("tiff");
+        fs::rename(&f.0, &tif).unwrap();
+        f.0 = tif;
+        for (tag, value, rejected) in [
+            (254u16, 1u32, true),
+            (255, 2, true),
+            (262, 32803, true),
+            (254, 2, false),
+        ] {
+            let mut bytes = b"II*\0\x08\0\0\0\x03\0".to_vec();
+            for (key, val) in [(tag, value), (256, 2), (257, 2)] {
+                bytes.extend(key.to_le_bytes());
+                bytes.extend_from_slice(b"\x04\0\x01\0\0\0");
+                bytes.extend(val.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0; 4]);
+            fs::write(&f.0, bytes).unwrap();
+            assert_eq!(
+                check_source_format(&f.0, Kind::Photo, "apple-imageio-v1:public.tiff", (2, 2))
+                    .is_err(),
+                rejected
+            );
+            // Another full-sized page selected by ImageIO doesn't inherit IFD0's reduced flag.
+            assert!(check_source_format(
+                &f.0,
+                Kind::Photo,
+                "apple-imageio-v1:public.tiff",
+                (640, 480)
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn platform_decoders_keep_format_identity_and_never_export_dng() {
+        let photo = "apple-imageio-v1:public.tiff";
+        let camera = "apple-camera-raw-v1:test:com.sony.arw-raw-image:8";
+        for (ext, identity, kind) in [("tif", photo, "photo"), ("arw", camera, "cameraRaw")] {
+            let mut f = Fixture::new(ext);
+            let renamed = f.0.with_extension(ext);
+            fs::rename(&f.0, &renamed).unwrap();
+            f.0 = renamed;
+            let mut m = f.metadata();
+            m["decoderIdentity"] = json!(identity);
+            // A TIFF-based DNG must not bypass its own checks by changing suffix or identity.
+            assert!(f.open(&rgba(), m).is_err());
+            // Minimal non-DNG IFD. Swift separately validates actual decoder output and geometry.
+            fs::write(&f.0, b"II\x2a\0\x08\0\0\0\0\0\0\0\0\0").unwrap();
+            let mut m = f.metadata();
+            assert!(f.open(&rgba(), m.clone()).is_err());
+            m["decoderIdentity"] = json!(identity);
+            let s = f.open(&rgba(), m).unwrap();
+            let info: Value = serde_json::from_str(&s.info().unwrap()).unwrap();
+            assert_eq!(info["kind"], kind);
+            assert!(info["asShotGains"].is_null());
+            assert_eq!(info["decoderIdentity"], identity);
+            let mut doc = edits::new_document(&s.revision, s.default.clone(), 1, 0).unwrap();
+            doc.version = 3;
+            doc.decoder_identity = Some(identity.into());
+            assert!(s.document(&doc.to_json()).is_ok());
+            doc.decoder_identity = Some("apple-raw-v1:test:8.dng".into());
+            assert!(s.document(&doc.to_json()).is_err());
+            assert_eq!(
+                s.export_dng(
+                    &f.0.with_extension("output.dng"),
+                    None,
+                    false,
+                    false,
+                    &AtomicBool::new(false)
+                )
+                .unwrap_err()
+                .0,
+                X3F_ERR_UNSUPPORTED
+            );
+        }
+        assert!(valid_identity("apple-imageio-v1:public.jpeg"));
+        assert!(!valid_identity("apple-imageio-v1:old_OS:public.jpeg"));
+        assert!(!valid_identity("apple-imageio-v1:public.camera-raw-image"));
+        assert!(!valid_identity(
+            "apple-camera-raw-v1:test:com.adobe.raw-image:8.dng"
+        ));
     }
 
     #[test]

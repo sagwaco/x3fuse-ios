@@ -481,6 +481,12 @@ final class AppTests: XCTestCase {
         let changed = try store.saveEdits(external, for: asset, replacing: initial)
         XCTAssertThrowsError(try store.saveEdits(saved, for: asset, replacing: initial))
         XCTAssertEqual(try Data(contentsOf: path), changed)
+        let missing = root.appendingPathComponent("missing.json")
+        try FileManager.default.removeItem(at: path)
+        try FileManager.default.createSymbolicLink(at: path, withDestinationURL: missing)
+        XCTAssertThrowsError(try store.loadEdits(for: asset))
+        XCTAssertThrowsError(try store.saveEdits(saved, for: asset, replacing: nil))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: path.path), missing.path)
     }
 
     func testRecipeReadRejectsOversizedFiles() throws {
@@ -488,6 +494,66 @@ final class AppTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: file) }
         try Data(repeating: 32, count: 1_048_577).write(to: file)
         XCTAssertThrowsError(try AssetStore.readBounded(file))
+    }
+
+    @MainActor
+    func testConflictedEditsCanBeRecoveredWithoutReplacingExternalRecipe() async throws {
+        try await resolveSaveConflict(keepCopy: true)
+    }
+
+    @MainActor
+    func testDiscardUnsavedEditsReopensExternalRecipe() async throws {
+        try await resolveSaveConflict(keepCopy: false)
+    }
+
+    @MainActor
+    private func resolveSaveConflict(keepCopy: Bool) async throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let source = scratch.appendingPathComponent("camera.x3f")
+        try Data("unchanged original".utf8).write(to: source)
+        let store = AssetStore(root: scratch.appendingPathComponent("library"))
+        let original = try store.importFile(source)
+        let engine = HeldEngine()
+        let model = AppModel(library: AssetLibrary(store: store), worker: engine)
+        model.assets = [original]
+        model.select(original.id)
+        try await waitUntil { engine.renderedSettings.count == 1 }
+        engine.completeRender()
+        try await waitUntil { !model.isRendering }
+        var external = try XCTUnwrap(model.currentEdits)
+        external.document.recipe.exposure = -1.5
+        external.document.recipe = try await engine.normalize(external.document.recipe)
+        let externalBytes = try store.saveEdits(external, for: original, replacing: nil)
+        model.changeSettings { $0.exposure = 2 }
+        try await waitUntil { model.selectedSaveError != nil }
+        model.changeSettings { $0.exposure = 3 }
+        XCTAssertEqual(model.settings.exposure, 2, "A failed CAS must not silently accept more edits")
+        model.select(nil)
+        model.select(original.id)
+        try await waitUntil { !model.selectionLoading }
+        XCTAssertTrue(model.canRecoverCopy)
+        XCTAssertNil(model.currentEdits)
+        XCTAssertEqual(try store.loadEdits(for: original).data, externalBytes)
+        if keepCopy {
+            model.recoverAsNewCopy()
+            try await waitUntil { model.assets.count == 2 && model.selectedID != original.id && model.currentEdits != nil }
+            let recovered = try XCTUnwrap(model.selectedAsset)
+            XCTAssertEqual(recovered.name, original.name)
+            XCTAssertEqual(try Data(contentsOf: recovered.sourceURL(in: store.root)), try Data(contentsOf: source))
+            guard case .current(let saved) = try store.loadEdits(for: recovered).content else { return XCTFail("Missing recovered recipe") }
+            XCTAssertEqual(saved.assetID, recovered.id)
+            XCTAssertEqual(saved.document.recipe.exposure, 2)
+        } else {
+            model.discardUnsavedEdits()
+            try await waitUntil { model.currentEdits != nil }
+            XCTAssertEqual(model.settings.exposure, -1.5)
+        }
+        XCTAssertNil(model.selectedSaveError)
+        XCTAssertEqual(try store.loadEdits(for: original).data, externalBytes)
+        model.enterBackground()
+        engine.completeRender()
     }
 
     private func snapshot(asset: ImportedAsset, exposure: Double) throws -> NativeEdits {

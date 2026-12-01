@@ -5,14 +5,9 @@ final class EditingSmokeTests: XCTestCase {
     func testCropAndCurveDrafts() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launch()
-
+        app.launchStudioAsset("DP2M0643.X3F", tool: "frame")
         let crop = app.buttons["editor.crop"]
-        if !crop.waitForExistence(timeout: 5) {
-            let fixture = app.cells.containing(.staticText, identifier: "DP2M0643.X3F").firstMatch
-            if fixture.waitForExistence(timeout: 10) { fixture.tap() }
-        }
-        XCTAssertTrue(crop.waitForExistence(timeout: 60), "Seed the simulator library with a RAW fixture before this smoke test.")
+
         reveal(crop, in: app)
         waitUntilEnabled(crop)
         crop.tap()
@@ -29,6 +24,7 @@ final class EditingSmokeTests: XCTestCase {
         app.buttons["crop.reset"].tap()
         app.buttons["crop.cancel"].tap()
         XCTAssertFalse(applyCrop.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["editor.preview"].firstMatch.waitForExistence(timeout: 30))
 
         reveal(crop, in: app)
         crop.tap()
@@ -38,6 +34,7 @@ final class EditingSmokeTests: XCTestCase {
         applyCrop.tap()
         XCTAssertFalse(applyCrop.exists)
 
+        app.selectStudioTool("light")
         let curves = app.buttons["editor.curves"]
         reveal(curves, in: app)
         curves.tap()
@@ -60,14 +57,50 @@ final class EditingSmokeTests: XCTestCase {
         output.adjust(toNormalizedSliderPosition: 0.1)
         applyCurve.tap()
         XCTAssertFalse(applyCurve.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["editor.preview"].firstMatch.waitForExistence(timeout: 30))
         XCTAssertFalse(app.alerts.firstMatch.exists)
         capture("Editor after Apply", app: app)
+    }
+
+    func testAngleHistoryAndRenderedHistogram() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchStudioAsset("DP2M0643.X3F", tool: "frame")
+        let histogram = app.buttons["editor.histogramToggle"]
+        waitUntilEnabled(histogram)
+        histogram.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["editor.histogram"].waitForExistence(timeout: 10))
+        let filmstrip = app.scrollViews["editor.filmstrip"]
+        if filmstrip.exists {
+            let preview = app.descendants(matching: .any)["editor.preview"].firstMatch
+            XCTAssertTrue(preview.exists)
+            // XCUI includes the home-indicator safe area in the scroll view's frame.
+            if app.frame.height > app.frame.width { XCTAssertLessThanOrEqual(filmstrip.frame.height, 90) }
+            XCTAssertGreaterThan(preview.frame.height, 3 * filmstrip.frame.height, "The image canvas must dominate the filmstrip.")
+        }
+        capture("Darkroom with rendered histogram", app: app)
+        let angle = app.sliders["editor.straighten"]
+        reveal(angle, in: app)
+        let initial = angle.value as? String
+        angle.adjust(toNormalizedSliderPosition: initial?.hasPrefix("-") == true ? 0.6 : 0.4)
+        let changed = angle.value as? String
+        XCTAssertNotEqual(initial, changed)
+        let undo = app.buttons["editor.undo"], redo = app.buttons["editor.redo"]
+        waitUntilEnabled(undo)
+        undo.tap()
+        XCTAssertEqual(angle.value as? String, initial)
+        waitUntilEnabled(redo)
+        redo.tap()
+        XCTAssertEqual(angle.value as? String, changed)
+        undo.tap()
+        XCTAssertEqual(angle.value as? String, initial)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
     }
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, scroll: XCUIElement? = nil) {
         for _ in 0..<6 {
             if element.isHittable { return }
-            (scroll ?? app.scrollViews.firstMatch).swipeUp()
+            (scroll ?? app.scrollViews["editor.inspector"]).swipeUp()
         }
         capture("Unreachable control", app: app)
         print(app.debugDescription)
@@ -84,5 +117,27 @@ final class EditingSmokeTests: XCTestCase {
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+}
+
+@MainActor
+extension XCUIApplication {
+    func launchStudioAsset(_ name: String, tool: String, file: StaticString = #filePath, line: UInt = #line) {
+        if !launchArguments.contains("--skip-welcome") { launchArguments.append("--skip-welcome") }
+        launch()
+        let tile = buttons["library.asset.\(name)"].firstMatch
+        if !tile.waitForExistence(timeout: 6) {
+            let grid = scrollViews.firstMatch
+            for _ in 0..<8 where grid.exists && !tile.isHittable { grid.swipeUp() }
+        }
+        XCTAssertTrue(tile.exists, "Seed a copied \(name) in the simulator library.", file: file, line: line)
+        tile.tap()
+        selectStudioTool(tool, file: file, line: line)
+    }
+
+    func selectStudioTool(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        let tool = buttons["editor.tool.\(name)"]
+        XCTAssertTrue(tool.waitForExistence(timeout: 10), file: file, line: line)
+        tool.tap()
     }
 }

@@ -12,7 +12,7 @@ copied into a unique asset directory and is never changed.
 - A valid ActiveArea, or the stored rectangle when ActiveArea is absent. Integer DefaultCrop origin and size must fit inside that area. Missing DefaultCrop is accepted only with zero active origin. The validated default crop defines the original editing frame.
 - DefaultUserCrop must be absent or full-frame. DefaultScale must be absent or [1, 1]. Ambiguous geometry is rejected.
 - As-shot white balance only. Custom temperature, tint, gains, demosaic modes, Sigma camera profiles, sensor monochrome, RAW denoise, and fill light are rejected. Film simulation and ordinary rendered-image adjustments remain available.
-- JPEG and 16-bit TIFF export reopen a full-resolution decode for supported files within the 24 MP limit. Larger-image export is disabled. The engine rejects proxy exports, so an enlarged preview can never become a full-resolution export. DNG conversion export and desktop sidecar exchange remain unavailable for DNG inputs.
+- JPEG and 16-bit TIFF export reopen a full-resolution decode for supported files within the 24 MP limit. Larger-image full-resolution export is disabled. The editor can instead save a clearly labeled sRGB preview JPEG (at most 1536 pixels on its long edge). The engine rejects full-resolution proxy exports, so an enlarged preview can never become a full-resolution export. DNG conversion export and desktop sidecar exchange remain unavailable for DNG inputs.
 
 Geometry is read from the actual RAW IFD with a bounded TIFF parser. ImageIO can
 report thumbnail geometry while decoding a different RAW crop. The parser checks

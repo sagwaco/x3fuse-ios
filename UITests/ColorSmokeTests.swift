@@ -5,11 +5,10 @@ final class ColorSmokeTests: XCTestCase {
     func testColorDraftsGesturesAndSavedEdits() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launch()
-        openEditor(app)
+        app.launchStudioAsset("DP0Q0010.X3F", tool: "color")
 
         let hsl = app.buttons["editor.hsl"]
-        reveal(hsl, in: app.scrollViews.firstMatch)
+        reveal(hsl, in: app.scrollViews["editor.inspector"])
         waitUntilEnabled(hsl)
         hsl.tap()
         let hslScroll = app.scrollViews["hsl.scroll"]
@@ -33,7 +32,7 @@ final class ColorSmokeTests: XCTestCase {
         XCTAssertFalse(app.buttons["hsl.apply"].exists)
 
         let grading = app.buttons["editor.grading"]
-        reveal(grading, in: app.scrollViews.firstMatch)
+        reveal(grading, in: app.scrollViews["editor.inspector"])
         grading.tap()
         let gradingScroll = app.scrollViews["grading.scroll"]
         XCTAssertTrue(app.buttons["grading.apply"].waitForExistence(timeout: 10))
@@ -68,15 +67,14 @@ final class ColorSmokeTests: XCTestCase {
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
         app.terminate()
-        app.launch()
-        openEditor(app)
-        reveal(hsl, in: app.scrollViews.firstMatch)
+        app.launchStudioAsset("DP0Q0010.X3F", tool: "color")
+        reveal(hsl, in: app.scrollViews["editor.inspector"])
         waitUntilEnabled(hsl)
         hsl.tap()
         XCTAssertTrue(hue.waitForExistence(timeout: 10))
         XCTAssertEqual(number(hue), savedHue, accuracy: 0.001, "Stored f32 values can round the draft value.")
         app.buttons["hsl.cancel"].tap()
-        reveal(grading, in: app.scrollViews.firstMatch)
+        reveal(grading, in: app.scrollViews["editor.inspector"])
         grading.tap()
         XCTAssertTrue(luminance.waitForExistence(timeout: 10))
         XCTAssertEqual(number(luminance), savedLuminance, accuracy: 0.001)
@@ -89,24 +87,17 @@ final class ColorSmokeTests: XCTestCase {
         Double(slider.value as? String ?? "") ?? .nan
     }
 
-    private func openEditor(_ app: XCUIApplication) {
-        if !app.buttons["editor.hsl"].waitForExistence(timeout: 5) {
-            let fixture = app.cells.containing(.staticText, identifier: "DP0Q0010.X3F").firstMatch
-            XCTAssertTrue(fixture.waitForExistence(timeout: 10), "Seed this simulator with a copied Quattro RAW before running the UI suite.")
-            fixture.tap()
-        }
-        XCTAssertTrue(app.buttons["editor.hsl"].waitForExistence(timeout: 60))
-    }
 
     private func reveal(_ element: XCUIElement, in scroll: XCUIElement) {
         if element.isHittable { return }
-        for _ in 0..<5 {
-            scroll.swipeUp()
-            if element.isHittable { return }
-        }
-        for _ in 0..<5 {
-            scroll.swipeDown()
-            if element.isHittable { return }
+        // A drag through the middle would turn the grading wheel rather than scroll the sheet.
+        let top = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.25))
+        let bottom = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.75))
+        for (start, end) in [(bottom, top), (top, bottom)] {
+            for _ in 0..<6 {
+                start.press(forDuration: 0.05, thenDragTo: end)
+                if element.isHittable { return }
+            }
         }
         XCTFail("The color control is not reachable: \(element.identifier)")
     }

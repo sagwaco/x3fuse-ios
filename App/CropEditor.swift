@@ -29,45 +29,16 @@ struct CropEditor: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                GeometryReader { geometry in
-                    if let frame {
-                        let scale = min(geometry.size.width / Double(frame.width), geometry.size.height / Double(frame.height))
-                        let size = CGSize(width: Double(frame.width) * scale, height: Double(frame.height) * scale)
-                        cropImage(frame, size: size)
-                            .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
-                    } else {
-                        VStack(spacing: 16) {
-                            if let error {
-                                Text(error).multilineTextAlignment(.center)
-                                Button("Reload preview") { Task { await loadPreview() } }
-                            } else { ProgressView("Preparing uncropped preview…") }
-                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+            GeometryReader { container in
+                let wide = container.size.width >= 680 || (container.size.width >= 520 && container.size.height < 420)
+                let layout = wide ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 12))
+                layout {
+                    preview
+                    controls.frame(width: wide ? min(310, container.size.width * 0.38) : nil,
+                                   height: wide ? nil : min(230, container.size.height * 0.38))
                 }
-                .frame(minHeight: 180)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Picker("Aspect ratio", selection: $aspect) {
-                            ForEach(presets, id: \.self) { Text($0).tag($0) }
-                        }.pickerStyle(.menu).accessibilityIdentifier("crop.aspect")
-                        HStack {
-                            Button("Reset crop") { setCrop(session.cameraCrop); aspect = "Free" }
-                                .accessibilityIdentifier("crop.reset")
-                            Spacer()
-                            Button("Full frame") { setCrop(.full); aspect = "Original" }
-                        }
-                        Text("Drag the corners to resize. Drag inside the crop to move it.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if session.recipe["straighten"] != 0 {
-                            Text("Straightening is hidden while cropping and will be restored when you apply.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        DisclosureGroup("Precise crop") { preciseControls }
-                    }.padding(.horizontal)
-                }.frame(maxHeight: 190)
             }
-            .padding(.vertical)
+            .padding(.vertical, 8)
             .navigationTitle("Crop")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -76,7 +47,7 @@ struct CropEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Apply") { model.applyCrop(crop, session: session); dismiss() }
-                        .disabled(frame == nil).accessibilityIdentifier("crop.apply")
+                        .disabled(frame == nil || model.selectedSaveError != nil).accessibilityIdentifier("crop.apply")
                 }
             }
             .onChange(of: aspect) { _, _ in
@@ -84,6 +55,48 @@ struct CropEditor: View {
             }
             .task(id: phase) { if phase == .active, frame == nil { await loadPreview() } }
         }
+    }
+
+    private var preview: some View {
+        GeometryReader { geometry in
+            if let frame {
+                let scale = min(geometry.size.width / Double(frame.width), geometry.size.height / Double(frame.height))
+                let size = CGSize(width: Double(frame.width) * scale, height: Double(frame.height) * scale)
+                cropImage(frame, size: size)
+                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+            } else {
+                VStack(spacing: 16) {
+                    if let error {
+                        Text(error).multilineTextAlignment(.center)
+                        Button("Reload preview") { Task { await loadPreview() } }
+                    } else { ProgressView("Preparing uncropped preview…") }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(.black)
+    }
+
+    private var controls: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("Aspect ratio", selection: $aspect) {
+                    ForEach(presets, id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.menu).accessibilityIdentifier("crop.aspect")
+                HStack {
+                    Button("Reset crop") { setCrop(session.cameraCrop); aspect = "Free" }
+                        .accessibilityIdentifier("crop.reset")
+                    Spacer()
+                    Button("Full frame") { setCrop(.full); aspect = "Original" }
+                }
+                Text("Drag the corners to resize. Drag inside the crop to move it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if session.recipe["straighten"] != 0 {
+                    Text("Straightening is hidden while cropping and will be restored when you apply.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                DisclosureGroup("Precise crop") { preciseControls }
+            }.padding(.horizontal)
+        }.accessibilityIdentifier("crop.controls")
     }
 
     private func setCrop(_ value: CropRect) {
