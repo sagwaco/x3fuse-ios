@@ -1,5 +1,15 @@
 import SwiftUI
 
+private extension CurvePoint {
+    init(location: CGPoint, in size: CGSize) {
+        self.init(x: Double(location.x / size.width), y: 1 - Double(location.y / size.height))
+    }
+
+    func location(in size: CGSize) -> CGPoint {
+        CGPoint(x: CGFloat(x) * size.width, y: CGFloat(1 - y) * size.height)
+    }
+}
+
 struct CurveEditor: View {
     @ObservedObject var model: AppModel
     let sourceID: UUID
@@ -75,7 +85,8 @@ struct CurveEditor: View {
                 Rectangle().fill(Color.secondary.opacity(0.08))
                     .contentShape(Rectangle())
                     .gesture(SpatialTapGesture().onEnded { value in
-                        if let index = draft.add(channel: channel, point: CurvePoint(x: value.location.x / size.width, y: 1 - value.location.y / size.height)) { selected = index }
+                        let point = CurvePoint(location: value.location, in: size)
+                        if let index = draft.add(channel: channel, point: point) { selected = index }
                     })
                 Path { path in
                     for fraction in [0.25, 0.5, 0.75] {
@@ -87,7 +98,7 @@ struct CurveEditor: View {
                 }.stroke(Color.secondary.opacity(0.3), lineWidth: 1).allowsHitTesting(false).accessibilityHidden(true)
                 Path { path in
                     for (index, sample) in CurveDraft.samples(points).enumerated() {
-                        let point = CGPoint(x: sample.x * size.width, y: (1 - sample.y) * size.height)
+                        let point = sample.location(in: size)
                         if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
                     }
                 }.stroke(color, lineWidth: 2).allowsHitTesting(false).accessibilityHidden(true)
@@ -97,10 +108,10 @@ struct CurveEditor: View {
                         Circle().fill(index == selected ? Color.accentColor : color).frame(width: 13, height: 13)
                             .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-                    .position(x: point.x * size.width, y: (1 - point.y) * size.height)
+                    .position(point.location(in: size))
                     .gesture(DragGesture(coordinateSpace: .named("curveGraph")).onChanged { value in
                         selected = index
-                        draft.move(index, channel: channel, to: CurvePoint(x: value.location.x / size.width, y: 1 - value.location.y / size.height))
+                        draft.move(index, channel: channel, to: CurvePoint(location: value.location, in: size))
                     })
                     .accessibilityLabel("Point \(index + 1)")
                     .accessibilityValue("Input \(Int(point.x * 100)) percent, output \(Int(point.y * 100)) percent")

@@ -104,14 +104,18 @@ struct CropRect: Equatable {
     }
 
     static func pictureQuad(pitch: Double, yaw: Double, image: CGSize) -> [CGPoint] {
-        let p = pitch * .pi / 180, y = yaw * .pi / 180
+        let p = CGFloat(pitch) * .pi / 180, y = CGFloat(yaw) * .pi / 180
         let cp = cos(p), sp = sin(p), cy = cos(y), sy = sin(y)
         let long = max(image.width, image.height)
-        return [CGPoint.zero, CGPoint(x: image.width, y: 0), CGPoint(x: image.width, y: image.height), CGPoint(x: 0, y: image.height)].map { point in
-            let x = (point.x - image.width / 2) / long, y = (point.y - image.height / 2) / long
+        let center = CGPoint(x: image.width / 2, y: image.height / 2)
+        let corners: [CGPoint] = [.zero, CGPoint(x: image.width, y: 0),
+                                  CGPoint(x: image.width, y: image.height), CGPoint(x: 0, y: image.height)]
+        return corners.map { point in
+            let x = (point.x - center.x) / long, y = (point.y - center.y) / long
             let z = -cp * sy * x + sp * y + cp * cy
-            return CGPoint(x: image.width / 2 + long * ((cy * x + sy) / z - sy / (cp * cy)),
-                           y: image.height / 2 + long * ((sp * sy * x + cp * y - sp * cy) / z + sp / cp))
+            let projectedX = (cy * x + sy) / z - sy / (cp * cy)
+            let projectedY = (sp * sy * x + cp * y - sp * cy) / z + sp / cp
+            return CGPoint(x: center.x + long * projectedX, y: center.y + long * projectedY)
         }
     }
 }

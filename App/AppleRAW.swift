@@ -416,8 +416,12 @@ enum AppleRAW {
             if try supports("isLuminanceNoiseReductionSupported", "setLuminanceNoiseReductionAmount:", { raw.isLuminanceNoiseReductionSupported }) { raw.luminanceNoiseReductionAmount = 0 }
             if try supports("isColorNoiseReductionSupported", "setColorNoiseReductionAmount:", { raw.isColorNoiseReductionSupported }) { raw.colorNoiseReductionAmount = 0 }
             if try supports("isMoireReductionSupported", "setMoireReductionAmount:", { raw.isMoireReductionSupported }) { raw.moireReductionAmount = 0 }
-            // Some iOS RAW runtimes do not implement the SDK's despeckle selectors.
-            if try supports("isDespeckleSupported", "setDespeckleAmount:", { raw.isDespeckleSupported }) { raw.despeckleAmount = 0 }
+            // Older SDKs omit these properties even when the runtime implements them.
+            if try supports("isDespeckleSupported", "setDespeckleAmount:", {
+                raw.value(forKey: "despeckleSupported") as? Bool == true
+            }) {
+                raw.setValue(0, forKey: "despeckleAmount")
+            }
             if try supports("isLensCorrectionSupported", "setLensCorrectionEnabled:", { raw.isLensCorrectionSupported }) { raw.isLensCorrectionEnabled = false }
             // Scaling can change the decoder's native size. Check source geometry first.
             _ = try originalDimensions(dng: dng, extent: CGRect(origin: .zero, size: raw.nativeSize))
