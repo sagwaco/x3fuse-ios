@@ -63,6 +63,7 @@ pixel and 48 per output pixel. For an uncropped 100 MP file that requires about
 6.1 GiB of **available process memory**, not installed RAM. Render and encode
 also check remaining headroom. Core Image's internal allocations vary by
 camera and device; 100 MP is a supported size, not a memory guarantee.
+See the [low-memory export plan](LOW_MEMORY_EXPORTS.md) for the proposed disk-backed path.
 
 To exercise exact 100 MP JPEG and TIFF exports in the simulator, set
 `TEST_RUNNER_X3FUSE_TEST_100MP=1` when running `ImageSourceTests`. The test
