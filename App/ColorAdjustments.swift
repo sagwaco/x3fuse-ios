@@ -104,7 +104,7 @@ struct GradingWheel: Equatable {
 
 }
 
-struct GradingDraft {
+struct GradingDraft: Equatable {
     private let original: [GradingZone: GradingWheel]
     private let originalBlending: Double
     private let originalBalance: Double

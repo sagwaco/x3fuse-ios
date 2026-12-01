@@ -12,15 +12,14 @@ private extension CurvePoint {
 
 struct CurveEditor: View {
     @ObservedObject var model: AppModel
-    let sourceID: UUID
-    @Environment(\.dismiss) private var dismiss
+    let session: AdjustmentSession
     @State private var draft: CurveDraft
     @State private var channel = CurveChannel.master
     @State private var selected = 0
 
-    init(model: AppModel, sourceID: UUID, recipe: EditSettings) {
-        self.model = model; self.sourceID = sourceID
-        _draft = State(initialValue: CurveDraft(recipe: recipe))
+    init(model: AppModel, session: AdjustmentSession) {
+        self.model = model; self.session = session
+        _draft = State(initialValue: CurveDraft(recipe: session.snapshot.document.recipe))
     }
 
     private var points: [CurvePoint] { draft.channels[channel] ?? CurveDraft.identity }
@@ -28,58 +27,40 @@ struct CurveEditor: View {
     private var color: Color { switch channel { case .master: return .primary; case .red: return .red; case .green: return .green; case .blue: return .blue } }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Picker("Channel", selection: $channel) {
-                        ForEach(CurveChannel.allCases) { Text($0.title).tag($0) }
-                    }.pickerStyle(.segmented).accessibilityIdentifier("curve.channel")
-                    graph.aspectRatio(1, contentMode: .fit).frame(maxWidth: 420).frame(maxWidth: .infinity)
-                    Text("Tap the graph to add a point. Drag a point to adjust it. Changes apply when you tap Apply.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Picker("Selected point", selection: $selected) {
-                        ForEach(points.indices, id: \.self) { Text("Point \($0 + 1)").tag($0) }
-                    }
-                    pointControl("Input", value: point.x, disabled: selected == 0 || selected == points.count - 1) { value in
-                        draft.move(selected, channel: channel, to: CurvePoint(x: value, y: point.y))
-                    }
-                    pointControl("Output", value: point.y) { value in
-                        draft.move(selected, channel: channel, to: CurvePoint(x: point.x, y: value))
-                    }
-                    HStack {
-                        Button("Add point") {
-                            if let point = draft.insertionPoint(channel: channel, selected: selected),
-                               let index = draft.add(channel: channel, point: point) { selected = index }
-                        }
-                        .disabled(draft.insertionPoint(channel: channel, selected: selected) == nil)
-                        .accessibilityIdentifier("curve.add")
-                        Button("Remove point") { draft.remove(selected, channel: channel); selected = max(0, selected - 1) }
-                            .disabled(selected == 0 || selected == points.count - 1)
-                        Spacer()
-                        Button("Reset channel") { draft.reset(channel); selected = 0 }
-                            .accessibilityIdentifier("curve.reset")
-                    }
-                }.padding()
+        InspectorPanel("Curves", id: "curve", canApply: model.selectedSaveError == nil,
+                       cancel: { model.endAdjustment(session) },
+                       apply: { model.applyAdjustment(session, change: draft.apply(to:)) }) {
+            Picker("Channel", selection: $channel) {
+                ForEach(CurveChannel.allCases) { Text($0.title).tag($0) }
+            }.studioSegmented().accessibilityIdentifier("curve.channel")
+            graph.aspectRatio(1, contentMode: .fit).frame(maxWidth: 220).frame(maxWidth: .infinity)
+            Text("Tap to add a point. Drag to adjust it. Changes preview on the photo. Tap Apply to keep them.")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("Selected point", selection: $selected) {
+                ForEach(points.indices, id: \.self) { Text("Point \($0 + 1)").tag($0) }
             }
-            .navigationTitle("Curves")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    DraftPreviewButton(model: model, sourceID: sourceID, apply: draft.apply(to:))
-                }
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.accessibilityIdentifier("curve.cancel")
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Apply") {
-                        if model.selectedID == sourceID { model.changeSettings { draft.apply(to: &$0) } }
-                        dismiss()
-                    }.disabled(model.selectedSaveError != nil).accessibilityIdentifier("curve.apply")
-                }
+            pointControl("Input", value: point.x, disabled: selected == 0 || selected == points.count - 1) { value in
+                draft.move(selected, channel: channel, to: CurvePoint(x: value, y: point.y))
             }
-            .onChange(of: channel) { _, _ in selected = 0 }
+            pointControl("Output", value: point.y) { value in
+                draft.move(selected, channel: channel, to: CurvePoint(x: point.x, y: value))
+            }
+            HStack {
+                Button("Add point") {
+                    if let point = draft.insertionPoint(channel: channel, selected: selected),
+                       let index = draft.add(channel: channel, point: point) { selected = index }
+                }
+                .disabled(draft.insertionPoint(channel: channel, selected: selected) == nil)
+                .accessibilityIdentifier("curve.add")
+                Button("Remove point") { draft.remove(selected, channel: channel); selected = max(0, selected - 1) }
+                    .disabled(selected == 0 || selected == points.count - 1)
+                Spacer()
+                Button("Reset channel") { draft.reset(channel); selected = 0 }
+                    .accessibilityIdentifier("curve.reset")
+            }
         }
-        .studioDraftSheet()
+        .onChange(of: draft.channels) { model.previewAdjustment(session, change: draft.apply(to:)) }
+        .onChange(of: channel) { selected = 0 }
     }
 
     private var graph: some View {

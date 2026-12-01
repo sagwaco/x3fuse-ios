@@ -18,10 +18,11 @@ final class WhiteBalancePickerTests: XCTestCase {
         XCTAssertNil(NeutralPickGeometry(image: .zero, view: fit.rect.size).normalized(.zero))
     }
 
+    @MainActor
     func testPickerSessionRejectsSourceSelectionRevisionAndDecoderChanges() {
         let asset = ImportedAsset(id: UUID(), name: "sample.x3i", sourceName: "source.x3i", importedAt: Date())
         let original = NativeEdits(assetID: asset.id, renderVersion: 20, document: RecipeDocument(sourceRevision: "original", recipe: EditSettings()))
-        let session = NeutralPickSession(asset: asset, snapshot: original)
+        let session = AdjustmentSession(kind: .neutral, asset: asset, snapshot: original)
         XCTAssertTrue(session.matches(original, selectedID: asset.id))
         XCTAssertFalse(session.matches(original, selectedID: UUID()))
         XCTAssertFalse(session.matches(nil, selectedID: asset.id))
@@ -31,6 +32,10 @@ final class WhiteBalancePickerTests: XCTestCase {
         changed = original; changed.document.sourceRevision = "new contents"
         XCTAssertFalse(session.matches(changed, selectedID: asset.id))
         changed = original; changed.decoderIdentity = "apple-raw-v1:example:8.dng"
+        XCTAssertFalse(session.matches(changed, selectedID: asset.id))
+        changed = original; changed.document.decoderIdentity = "apple-raw-v1:example:8.dng"
+        XCTAssertFalse(session.matches(changed, selectedID: asset.id))
+        changed = NativeEdits(assetID: asset.id, renderVersion: original.renderVersion + 1, document: original.document)
         XCTAssertFalse(session.matches(changed, selectedID: asset.id))
     }
 

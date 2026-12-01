@@ -5,6 +5,59 @@ final class CameraMatchingSmokeTests: XCTestCase {
     func testQuattroCameraMatchingAndPersistence() { checkCameraMatching("DP0Q0010.X3F") }
     func testMerrillCameraMatchingAndPersistence() { checkCameraMatching("DP2M0643.X3F") }
 
+    func testNeutralSampleUsesCanvasAndCancelLeavesEditsAlone() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchStudioAsset("DP0Q0010.X3F", tool: "raw")
+        let open = app.buttons["editor.neutralPicker"], undo = app.buttons["editor.undo"]
+        let inspector = app.scrollViews["editor.inspector"]
+        waitUntilEnabled(open)
+        app.revealControl(open, in: inspector)
+        let balance = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'White balance'")).firstMatch
+        let originalBalance = try XCTUnwrap(balance.value as? String)
+        let couldUndo = undo.isEnabled
+        open.tap()
+
+        let canvas = app.descendants(matching: .any)["editor.neutralPicker.canvas"].firstMatch
+        let apply = app.buttons["editor.neutralPicker.apply"], cancel = app.buttons["editor.neutralPicker.cancel"]
+        waitUntilEnabled(apply)
+        XCTAssertTrue(canvas.exists)
+        XCTAssertFalse(canvas.frame.intersects(cancel.frame), "The crosshair belongs on the photo, outside the inspector.")
+        XCTAssertFalse(app.sheets.firstMatch.exists)
+        let before = canvas.value as? String
+        XCTAssertNotNil(before)
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.56, dy: 0.5)).tap()
+        XCTAssertNotEqual(canvas.value as? String, before)
+        capture("Neutral sample on the main canvas", app)
+        cancel.tap()
+        waitUntilEnabled(open)
+        XCTAssertFalse(canvas.exists)
+        XCTAssertEqual(undo.isEnabled, couldUndo)
+        XCTAssertEqual(balance.value as? String, originalBalance)
+
+        app.revealControl(open, in: inspector)
+        open.tap()
+        waitUntilEnabled(apply)
+        // Use image coordinates, not canvas offsets: the reference midtone must be independent of letterboxing.
+        let sampler = app.scrollViews["editor.neutralPicker.scroll"]
+        let horizontal = app.sliders["Horizontal position"], vertical = app.sliders["Vertical position"]
+        app.revealControl(horizontal, in: sampler)
+        horizontal.adjust(toNormalizedSliderPosition: 0.415)
+        app.revealControl(vertical, in: sampler)
+        vertical.adjust(toNormalizedSliderPosition: 0.585)
+        apply.tap()
+        waitUntilEnabled(open)
+        XCTAssertFalse(canvas.exists)
+        waitUntilEnabled(undo)
+        let sampledBalance = try XCTUnwrap(balance.value as? String)
+        undo.tap()
+        waitUntilEnabled(app.buttons["editor.redo"])
+        XCTAssertTrue(sampledBalance.hasSuffix(" K"), "Expected calibrated white balance, got \(sampledBalance)")
+        XCTAssertNotEqual(sampledBalance, originalBalance)
+        XCTAssertEqual(balance.value as? String, originalBalance)
+        XCTAssertEqual(undo.isEnabled, couldUndo, "Sampling should make one undo step.")
+    }
+
     private func checkCameraMatching(_ filename: String) {
         continueAfterFailure = false
         let app = XCUIApplication()

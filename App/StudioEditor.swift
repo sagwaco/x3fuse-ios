@@ -16,7 +16,7 @@ private enum StudioTool: String, CaseIterable {
 }
 
 private enum StudioSheet: String, Identifiable {
-    case curves, hsl, grading, film, info, exportOptions, compare
+    case info, exportOptions, compare
     var id: Self { self }
 }
 
@@ -28,6 +28,8 @@ struct EditorView: View {
     @State private var importingSidecar = false
     @State private var pendingSidecar: URL?
     @State private var sidecarAssetID: UUID?
+    @AccessibilityFocusState private var returnFocus: AdjustmentSession.Kind?
+    @State private var neutralPoint = CGPoint(x: 0.5, y: 0.5)
     @State private var showingHistogram = false
     @State private var scope = StudioScope.histogram
     @State private var confirmingReset = false
@@ -41,32 +43,31 @@ struct EditorView: View {
     }
     private var exportLimited: Bool { model.imageInfo?.canExportFullResolution == false }
     private var busy: Bool { model.isExporting || model.isBenchmarking || model.isTransferringRecipe || model.isApplyingLook || model.isImporting }
-    private var editsLocked: Bool { busy || model.isCropping || model.selectionLoading || model.currentEdits == nil || model.selectedSaveError != nil }
+    private var editsLocked: Bool { busy || model.adjustment != nil || model.isCropping || model.selectionLoading || model.currentEdits == nil || model.selectedSaveError != nil }
     private var canOpenCrop: Bool { !editsLocked && sheet == nil && !importingSidecar && pendingSidecar == nil && model.canStartBatchExport }
     private let surface = Color(white: 0.095)
 
     var body: some View {
         GeometryReader { proxy in
             let wide = proxy.size.width >= 720 || (proxy.size.height < 460 && proxy.size.width >= 585)
-            if wide {
-                HStack(spacing: 0) {
-                    VStack(spacing: 0) {
-                        canvas
-                        if proxy.size.height >= 470 && model.assets.count > 1 { filmstrip.frame(height: 60) }
-                    }
-                    Divider()
-                    inspector.frame(width: min(365, max(296, proxy.size.width * 0.35)))
-                }
-            } else {
+            // Preserve the inspector's draft and scroll position across rotation.
+            let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
                 VStack(spacing: 0) {
                     canvas
-                    Divider()
-                    inspector.frame(height: proxy.size.height * (typeSize.isAccessibilitySize ? 0.57 : 0.44))
+                    if wide && proxy.size.height >= 470 && model.assets.count > 1 { filmstrip.frame(height: 60) }
                 }
+                Rectangle().fill(.separator).frame(width: wide ? 1 : nil, height: wide ? nil : 1)
+                inspector.frame(width: wide ? min(365, max(296, proxy.size.width * 0.35)) : nil,
+                                height: wide ? nil : proxy.size.height * (typeSize.isAccessibilitySize ? 0.57 : 0.44))
             }
         }
         .background(.black)
         .onChange(of: scope) { showingHistogram = true }
+        .onChange(of: model.adjustment?.kind) { old, new in
+            if new == .neutral { neutralPoint = CGPoint(x: 0.5, y: 0.5) }
+            if new == nil, model.canBeginAdjustment { returnFocus = old }
+        }
         .onChange(of: sigma) { _, supportsRAWTools in
             if !supportsRAWTools && tool == .raw { tool = .film }
         }
@@ -81,27 +82,18 @@ struct EditorView: View {
                     .disabled(editsLocked || !model.canRedo).accessibilityIdentifier("editor.redo")
                 Button(action: openCrop) { Label("Crop", systemImage: "crop") }
                     .disabled(!canOpenCrop).accessibilityIdentifier("editor.cropShortcut")
-                actionsMenu.disabled(model.isCropping)
+                actionsMenu.disabled(model.isCropping || model.adjustment != nil)
             }
         }
         .fullScreenCover(item: $model.cropSession) { session in
             CropEditor(model: model, session: session)
         }
         .sheet(item: $sheet) { panel in
-            if let sourceID = model.selectedID {
-                switch panel {
-                case .curves: CurveEditor(model: model, sourceID: sourceID, recipe: model.settings)
-                case .hsl: HSLEditor(model: model, sourceID: sourceID, recipe: model.settings)
-                case .grading: GradingEditor(model: model, sourceID: sourceID, recipe: model.settings)
-                case .film:
-                    if let catalog = model.imageInfo?.catalog {
-                        FilmEditor(model: model, sourceID: sourceID, recipe: model.settings, catalog: catalog)
-                    }
-                case .info: imageInfo
-                case .compare: CompareView(model: model)
-                case .exportOptions:
-                    if let asset = model.selectedAsset { BatchExportSheet(model: model, assets: [asset]) }
-                }
+            switch panel {
+            case .info: imageInfo
+            case .compare: CompareView(model: model)
+            case .exportOptions:
+                if let asset = model.selectedAsset { BatchExportSheet(model: model, assets: [asset]) }
             }
         }
         .fileImporter(isPresented: $importingSidecar, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
@@ -125,12 +117,23 @@ struct EditorView: View {
         }
     }
 
+    private var sampling: Bool { model.adjustment?.kind == .neutral }
+    private var displayedFrame: PixelFrame? { model.adjustmentPreview?.frame ?? model.frame }
+
     private var canvas: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
                 Color.black
-                if let frame = model.frame, let id = model.selectedID {
-                    PixelView(frame: frame, sourceID: id).accessibilityIdentifier("editor.preview")
+                if sampling {
+                    if let frame = model.adjustmentPreview?.frame {
+                        NeutralSampleCanvas(frame: frame, point: $neutralPoint)
+                    } else if model.isRendering {
+                        ProgressView("Preparing neutral sample…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else if let frame = displayedFrame, let id = model.selectedID {
+                    PixelView(frame: frame, sourceID: id)
+                        .accessibilityLabel(model.adjustmentPreview == nil ? "Edited image preview" : "Unsaved draft preview")
+                        .accessibilityIdentifier("editor.preview")
                     if showingHistogram {
                         StudioHistogram(frame: frame, mode: scope).id(frame.id)
                             .frame(width: scope == .histogram ? 132 : 160, height: scope == .histogram ? 62 : 100)
@@ -152,7 +155,7 @@ struct EditorView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if model.selectedAsset?.sourceName.lowercased().hasSuffix(".x3i") == true,
+                if model.adjustment == nil, model.selectedAsset?.sourceName.lowercased().hasSuffix(".x3i") == true,
                    model.settings.fields["x3iSource"] == .string("merge") {
                     Button("Use middle exposure") { model.changeSettings { $0.fields["x3iSource"] = .string("middle_exposure") } }
                         .buttonStyle(.bordered).background(.regularMaterial, in: .capsule).padding(8)
@@ -161,10 +164,10 @@ struct EditorView: View {
             }.clipped()
             HStack(spacing: 8) {
                 if busy || model.isRendering { ProgressView().controlSize(.mini) }
-                Text(model.status).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(model.adjustmentStatus ?? model.status).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .lineLimit(2).accessibilityIdentifier("editor.status")
                 Spacer(minLength: 0)
-                if showingHistogram, model.frame != nil {
+                if !sampling, showingHistogram, displayedFrame != nil {
                     StudioScopePicker(mode: $scope).labelsHidden().controlSize(.small)
                 }
                 if model.frame == nil && !model.selectionLoading && !model.isRendering && model.selectedSaveError == nil {
@@ -175,7 +178,7 @@ struct EditorView: View {
                 }
                 .foregroundStyle(showingHistogram ? Color.accentColor : .secondary)
                 .accessibilityLabel(scope == .histogram ? "Histogram" : "Image scope").accessibilityValue(showingHistogram ? "Shown" : "Hidden")
-                .accessibilityIdentifier("editor.histogramToggle").disabled(model.frame == nil)
+                .accessibilityIdentifier("editor.histogramToggle").disabled(sampling || displayedFrame == nil)
             }.padding(.leading, 14).padding(.trailing, 5).background(Color(white: 0.055))
         }
     }
@@ -200,7 +203,7 @@ struct EditorView: View {
                 }.padding(.horizontal, 10).padding(.vertical, 6)
             }
             .scrollIndicators(.hidden).background(surface).accessibilityIdentifier("editor.filmstrip")
-            .disabled(busy || model.isCropping || model.selectionLoading)
+            .disabled(busy || model.adjustment != nil || model.isCropping || model.selectionLoading)
             .onChange(of: model.selectedID, initial: true) { _, id in if let id { reader.scrollTo(id, anchor: .center) } }
         }
     }
@@ -229,7 +232,30 @@ struct EditorView: View {
                     }.frame(maxWidth: .infinity, alignment: .leading).padding().disabled(busy || model.selectionLoading)
                 }
             }.background(surface)
-        } else { toolsInspector }
+        } else {
+            // Return to the same tool and scroll position after Apply or Cancel.
+            toolsInspector
+                .opacity(model.adjustment == nil ? 1 : 0)
+                .allowsHitTesting(model.adjustment == nil)
+                .accessibilityHidden(model.adjustment != nil)
+                .overlay {
+                    if let session = model.adjustment {
+                        adjustmentPanel(session).id(session.id).background(surface)
+                    }
+                }
+                .background(surface)
+        }
+    }
+
+    @ViewBuilder private func adjustmentPanel(_ session: AdjustmentSession) -> some View {
+        switch session.kind {
+        case .curves: CurveEditor(model: model, session: session)
+        case .hsl: HSLEditor(model: model, session: session)
+        case .grading: GradingEditor(model: model, session: session)
+        case .film:
+            if let catalog = model.imageInfo?.catalog { FilmEditor(model: model, session: session, catalog: catalog) }
+        case .neutral: WhiteBalancePicker(model: model, session: session, point: $neutralPoint)
+        }
     }
 
     private var toolsInspector: some View {
@@ -273,8 +299,8 @@ struct EditorView: View {
                         switch tool {
                         case .light: lightControls
                         case .color: colorControls
-                        case .film: FilmStudioPanel(model: model, openAdvanced: { sheet = .film }).id(model.selectedID)
-                        case .raw: if sigma { SigmaStudioPanel(model: model).id(model.selectedID) }
+                        case .film: FilmStudioPanel(model: model, returnFocus: $returnFocus).id(model.selectedID)
+                        case .raw: if sigma { SigmaStudioPanel(model: model, returnFocus: $returnFocus).id(model.selectedID) }
                         case .frame: geometryControls
                         case .detail: DetailControls(model: model).id(model.selectedID).accessibilityIdentifier("editor.detail")
                         }
@@ -286,7 +312,8 @@ struct EditorView: View {
     }
 
     @ViewBuilder private var lightControls: some View {
-        action("Tone curves", symbol: "point.topleft.down.to.point.bottomright.curvepath", id: "curves") { sheet = .curves }
+        action("Tone curves", symbol: "point.topleft.down.to.point.bottomright.curvepath", id: "curves") { model.beginAdjustment(.curves) }
+            .disabled(!model.canBeginAdjustment).accessibilityFocused($returnFocus, equals: .curves)
         if let film = model.settings.film {
             let ev = film["evFilm"]?.number ?? 0
             control("Film exposure", value: Binding(get: { ev }, set: { value in model.changeSettings { $0.film?["evFilm"] = .number(value) } }),
@@ -300,8 +327,10 @@ struct EditorView: View {
     }
 
     @ViewBuilder private var colorControls: some View {
-        action("HSL color mixer", symbol: "slider.horizontal.3", id: "hsl") { sheet = .hsl }
-        action("Color grading", symbol: "circle.hexagongrid", id: "grading") { sheet = .grading }
+        action("HSL color mixer", symbol: "slider.horizontal.3", id: "hsl") { model.beginAdjustment(.hsl) }
+            .disabled(!model.canBeginAdjustment).accessibilityFocused($returnFocus, equals: .hsl)
+        action("Color grading", symbol: "circle.hexagongrid", id: "grading") { model.beginAdjustment(.grading) }
+            .disabled(!model.canBeginAdjustment).accessibilityFocused($returnFocus, equals: .grading)
         field("Saturation", key: "saturation")
         field("Vibrance", key: "vibrance")
         if sigma && model.settings.fields["rawColor"]?.object == nil {

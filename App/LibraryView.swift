@@ -91,6 +91,7 @@ struct LibraryView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var path: [LibraryRoute] = []
+    @State private var editorUsesSidebar: Bool?
     @State private var section = LibrarySection.library
     @State private var columns = NavigationSplitViewVisibility.automatic
     @State private var query = LibraryQuery()
@@ -111,12 +112,12 @@ struct LibraryView: View {
     }
 
     /// Work that must not lose its selected image or start a second import.
-    private var locked: Bool { model.isExporting || model.isBenchmarking || model.isTransferringRecipe }
+    private var locked: Bool { model.adjustment != nil || model.isExporting || model.isBenchmarking || model.isTransferringRecipe }
     private var importLocked: Bool { locked || model.isImporting }
 
     var body: some View {
         Group {
-            if sizeClass == .regular {
+            if editorUsesSidebar ?? (sizeClass == .regular) {
                 NavigationSplitView(columnVisibility: $columns) {
                     sidebar
                 } detail: {
@@ -148,6 +149,8 @@ struct LibraryView: View {
             }
         }
         .onChange(of: path) { _, path in
+            // Replacing the navigation stack on a size-class change would reset the open inspector's draft.
+            editorUsesSidebar = path.isEmpty ? nil : editorUsesSidebar ?? (sizeClass == .regular)
             // Only a real pop reaches this with a selection; filmstrip changes keep the route.
             if path.isEmpty, model.selectedID != nil { model.select(nil) }
             columns = path.isEmpty ? .automatic : .detailOnly

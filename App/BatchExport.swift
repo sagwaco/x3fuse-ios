@@ -59,7 +59,7 @@ extension AssetLibrary {
 extension AppModel {
     var canStartBatchExport: Bool {
         canWorkInForeground && !isExporting && !isImporting && !isBenchmarking && !selectionLoading && !isApplyingLook
-            && !isCropping && !isTransferringRecipe && !isPreparingNoise
+            && adjustment == nil && !isCropping && !isTransferringRecipe && !isPreparingNoise
     }
 }
 

@@ -3,7 +3,7 @@ import SwiftUI
 /// Film stock, print finish and black and white controls. Stock changes render on the photo canvas.
 struct FilmStudioPanel: View {
     @ObservedObject var model: AppModel
-    let openAdvanced: () -> Void
+    let returnFocus: AccessibilityFocusState<AdjustmentSession.Kind?>.Binding
     @State private var kind = StockKind.all
     @State private var draft: FilmDraft?
     @State private var draftSource: UUID?
@@ -35,8 +35,10 @@ struct FilmStudioPanel: View {
                 StudioGroup(title: "Black and white") { MonochromeControls(model: model) }
                     .accessibilityElement(children: .contain).accessibilityIdentifier("editor.monochrome")
             }
-            StudioRowButton(title: "Advanced film", detail: "Exposure, paper, grain and halation", symbol: "film.stack", action: openAdvanced)
-                .disabled(film == nil).accessibilityIdentifier("editor.filmAdvanced")
+            StudioRowButton(title: "Advanced film", detail: dirty ? "Apply or cancel Finish first" : "Exposure, paper, grain and halation",
+                            symbol: "film.stack", action: { model.beginAdjustment(.film) })
+                .accessibilityFocused(returnFocus, equals: .film)
+                .disabled(dirty || film == nil || !model.canBeginAdjustment).accessibilityIdentifier("editor.filmAdvanced")
         }
         .onChange(of: film) { draft = nil }
         .onChange(of: model.selectedID) { draft = nil }
@@ -121,7 +123,7 @@ struct FilmStudioPanel: View {
 /// Sigma X3F and X3I controls: camera color modes, X3 Fill Light, neutral white balance, full spectrum and X3I source.
 struct SigmaStudioPanel: View {
     @ObservedObject var model: AppModel
-    @State private var picker: NeutralPickSession?
+    let returnFocus: AccessibilityFocusState<AdjustmentSession.Kind?>.Binding
 
     private var sigma: Bool { model.selectedAsset?.isSigmaRAW == true }
     private var mix: RawLayerMix? { RawLayerMix(recipe: model.settings) }
@@ -145,16 +147,14 @@ struct SigmaStudioPanel: View {
                 }
                 StudioGroup(title: "White balance", detail: whiteBalanceName) {
                     StudioRowButton(title: "Sample a neutral area", detail: nil, symbol: "eyedropper") {
-                        if let asset = model.selectedAsset, asset.isSigmaRAW, let snapshot = model.currentEdits {
-                            picker = NeutralPickSession(asset: asset, snapshot: snapshot)
-                        }
-                    }.accessibilityIdentifier("editor.neutralPicker")
+                        model.beginAdjustment(.neutral)
+                    }.disabled(!model.canBeginAdjustment).accessibilityIdentifier("editor.neutralPicker")
+                        .accessibilityFocused(returnFocus, equals: .neutral)
                 }
                 fullSpectrum
                 X3ISourceControl(model: model)
             }
             .accessibilityElement(children: .contain).accessibilityIdentifier("editor.sigmaRaw")
-            .sheet(item: $picker) { WhiteBalancePicker(model: model, session: $0) }
         } else {
             Text("These tools need a Sigma X3F or X3I original.").font(.footnote).foregroundStyle(.secondary)
         }

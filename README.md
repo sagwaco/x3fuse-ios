@@ -82,20 +82,24 @@ X3 Fill Light, neutral white-balance sampler and full-spectrum controls. Choosin
 a camera profile turns off film while preserving unrelated edits. These Sigma
 controls are not offered on DNG or ordinary photos.
 
-Curve, HSL, grading and advanced film sheets offer **Preview Draft** to see a
-change without saving it. Return to the controls, then Apply or Cancel. The
-curve editor supports master, red, green, and blue channels. Add, move or remove
-points with touch or the point controls.
+Tone curves, HSL, Color grading and Advanced film open in the edit column,
+beside the photo on wide screens and below it on iPhone in portrait. Adjust a
+control to preview the unsaved result directly on the canvas. **Apply** saves
+the draft as one undoable edit; **Cancel** restores the previous image. The
+neutral white-balance sampler uses the same layout: tap a midtone on the fitted
+photo, or position the crosshair with the sliders, then tap **Apply**.
+
+The curve editor supports master, red, green, and blue channels. Add, move or
+remove points with touch or the point controls.
 
 Use HSL to change hue, saturation, and luminance for eight color bands. Color grading
 has separate shadows, midtones, and highlights wheels, plus blending and balance.
-Drag a wheel or use its hue, strength, and luminance controls. These sheets keep a
-draft until Apply; Cancel discards the draft. Reset band or Reset wheel changes only
+Drag a wheel or use its hue, strength, and luminance controls. Reset band or Reset wheel changes only
 the selected band or wheel. Reset HSL clears all bands. Reset grading also restores
 blending to 50 and balance to 0. Monochrome sources and monochrome film hide these
 color effects; the app shows a notice and keeps the values in the recipe.
 
-Use Advanced film after enabling Film. The sheet controls film exposure, paper,
+Use Advanced film after enabling Film. The panel controls film exposure, paper,
 automatic or manual paper exposure, direct negative scan, film and paper gamma,
 filtration, couplers, grain, and halation. Apply saves the draft; Cancel discards it.
 Paper exposure uses the renderer value: positive values darken the print. Gamma is
@@ -175,7 +179,7 @@ relaunch checks on a disposable iPhone simulator, run
 `bash scripts/test-media-workflow.sh` after generating the project. To also
 exercise the actual Files folder picker with a nested DCIM and a real Sigma
 original, run `X3F_MEDIA_RAW_FIXTURE=/path/to/photo.X3F bash scripts/test-media-workflow.sh`.
-The separate `X3FuseNativeUISmoke` scheme also checks first run, editing sheets
+The separate `X3FuseNativeUISmoke` scheme also checks first run, inline editing panels
 and real RAW fixtures, saving screenshots in the test result. First import a copied RAW into
 the simulator app, or run its `--benchmark` path once. The camera matching tests
 require both `DP2M0643.X3F` and `DP0Q0010.X3F`. Then run:

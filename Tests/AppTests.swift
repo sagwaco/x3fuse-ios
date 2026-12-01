@@ -251,6 +251,76 @@ final class AppTests: XCTestCase {
     }
 
     @MainActor
+    func testInspectorDraftCoalescesWithoutSavingAndOnlyAppliesItsOwnPixels() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = ImportedAsset(id: UUID(), name: "photo.x3f", sourceName: "source.x3f", importedAt: Date())
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(asset.id.uuidString), withIntermediateDirectories: true)
+        let store = AssetStore(root: root), engine = HeldEngine()
+        let model = AppModel(library: AssetLibrary(store: store), worker: engine)
+        model.assets = [asset]; model.select(asset.id)
+        try await waitUntil { engine.renderedSettings.count == 1 }
+        engine.completeRender()
+        try await waitUntil { model.frame != nil && !model.isRendering }
+        let original = try XCTUnwrap(model.frame).id
+        let snapshot = try XCTUnwrap(model.currentEdits)
+
+        model.beginAdjustment(.curves)
+        let first = try XCTUnwrap(model.adjustment)
+        model.previewAdjustment(first) { $0.exposure = 1 }
+        try await waitUntil { engine.renderedSettings.count == 2 }
+        for n in 1...20 { model.previewAdjustment(first) { $0.exposure = Double(n) / 10 } }
+        engine.completeRender()
+        try await waitUntil { engine.renderedSettings.count == 3 }
+        XCTAssertNil(model.adjustmentPreview)
+        XCTAssertEqual(engine.renderedSettings.last?.exposure, 2)
+        engine.completeRender()
+        try await waitUntil { model.adjustmentPreview != nil }
+        XCTAssertEqual(model.frame?.id, original)
+        XCTAssertEqual(model.currentEdits, snapshot)
+        XCTAssertFalse(model.hasPendingEdits(for: asset.id))
+        model.endAdjustment(first)
+        XCTAssertNil(model.adjustmentPreview)
+        XCTAssertEqual(model.frame?.id, original)
+        XCTAssertFalse(model.canUndo)
+        XCTAssertNil(try store.loadEdits(for: asset).data)
+
+        model.beginAdjustment(.grading)
+        let next = try XCTUnwrap(model.adjustment)
+        model.applyAdjustment(first) { $0.exposure = -1 }
+        XCTAssertEqual(model.adjustment?.id, next.id, "Stale Apply cannot close the current panel.")
+        model.previewAdjustment(next) { $0.exposure = 1 }
+        try await waitUntil { engine.renderedSettings.count == 4 }
+        engine.completeRender()
+        try await waitUntil { model.adjustmentPreview != nil }
+        let preview = try XCTUnwrap(model.adjustmentPreview).frame.id
+        model.applyAdjustment(next) { $0.exposure = 1 }
+        XCTAssertEqual(model.frame?.id, preview, "Apply should keep the pixels already on screen.")
+        XCTAssertNil(model.adjustment)
+        XCTAssertEqual(model.settings.exposure, 1)
+        XCTAssertEqual(model.currentEdits?.document.revision, snapshot.document.revision + 1)
+        model.undoEdit()
+        XCTAssertEqual(model.settings.exposure, snapshot.document.recipe.exposure)
+        XCTAssertFalse(model.canUndo, "The entire draft is one undoable change.")
+        try await waitUntil { engine.renderedSettings.count == 5 }
+        engine.completeRender()
+        try await waitUntil { !model.isRendering }
+        model.beginAdjustment(.neutral)
+        let sampler = try XCTUnwrap(model.adjustment)
+        try await waitUntil { engine.renderedSettings.count == 6 }
+        model.memoryWarning()
+        engine.completeRender()
+        try await waitUntil { !model.isRendering }
+        XCTAssertNil(model.adjustment)
+        XCTAssertNil(model.frame)
+        XCTAssertNil(model.adjustmentPreview, "A late draft render must not restore released pixels.")
+        model.applyAdjustment(sampler) { $0.exposure = 3 }
+        XCTAssertEqual(model.settings.exposure, snapshot.document.recipe.exposure)
+        model.enterBackground()
+        try await waitUntil { !model.hasPendingEdits(for: asset.id) }
+    }
+
+    @MainActor
     func testUnmountedCropReleasesOwnershipOnMemoryWarningAndSelectionChange() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

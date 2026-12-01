@@ -1,101 +1,70 @@
 import SwiftUI
 
-extension View {
-    @ViewBuilder @MainActor func studioDraftSheet() -> some View {
-        if UIDevice.current.userInterfaceIdiom == .phone {
-            presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
-                .presentationContentInteraction(.scrolls)
-        } else {
-            // A medium iPad form sheet leaves too little height for the wheel or curves graph.
-            self
-        }
-    }
-}
-
-private struct DraftPreviewRequest: Identifiable {
+struct AdjustmentSession: Identifiable {
+    enum Kind: Hashable { case curves, hsl, grading, film, neutral }
     let id = UUID()
+    let kind: Kind
     let asset: ImportedAsset
     let snapshot: NativeEdits
-    let recipe: EditSettings
-}
 
-struct DraftPreviewButton: View {
-    @ObservedObject var model: AppModel
-    let sourceID: UUID
-    let apply: (inout EditSettings) -> Void
-    @State private var request: DraftPreviewRequest?
+    func matches(_ current: NativeEdits?, selectedID: UUID?) -> Bool {
+        guard selectedID == asset.id, snapshot.assetID == asset.id, let current, current.assetID == asset.id else { return false }
+        let before = snapshot.document, now = current.document
+        return current.renderVersion == snapshot.renderVersion && current.decoderIdentity == snapshot.decoderIdentity
+            && now.decoderIdentity == before.decoderIdentity && now.sourceRevision == before.sourceRevision
+            && now.revision == before.revision && now.updatedMs == before.updatedMs
+            && (kind != .neutral || (asset.isSigmaRAW && current.decoderIdentity == nil && now.decoderIdentity == nil))
+    }
 
-    var body: some View {
-        Button {
-            guard model.selectedID == sourceID, let asset = model.selectedAsset,
-                  let snapshot = model.currentEdits, snapshot.assetID == sourceID else { return }
-            var recipe = model.settings
-            apply(&recipe)
-            request = DraftPreviewRequest(asset: asset, snapshot: snapshot, recipe: recipe)
-        } label: { Label("Preview Draft", systemImage: "eye") }
-        .disabled(!model.canStartBatchExport || model.isRendering || model.currentEdits == nil || model.selectedSaveError != nil || model.selectedID != sourceID)
-        .accessibilityHint("Render these changes without applying them.").accessibilityIdentifier("draft.preview")
-        .fullScreenCover(item: $request) { DraftPreview(model: model, request: $0) }
+    @MainActor func isCurrent(in model: AppModel) -> Bool {
+        model.adjustment?.id == id && model.canWorkInForeground && model.selectedSaveError == nil
+            && matches(model.currentEdits, selectedID: model.selectedID)
     }
 }
 
-private struct DraftPreview: View {
-    @ObservedObject var model: AppModel
-    let request: DraftPreviewRequest
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var phase
-    @State private var frame: PixelFrame?
-    @State private var failure: String?
-    @State private var rendering = false
+struct InspectorPanel<Content: View>: View {
+    let title: String
+    let id: String
+    let canApply: Bool
+    let cancel: () -> Void
+    let apply: () -> Void
+    @ViewBuilder let content: Content
+    @AccessibilityFocusState private var headingFocused: Bool
 
-    private var current: Bool {
-        model.selectedID == request.asset.id && model.currentEdits?.document.revision == request.snapshot.document.revision
-            && model.currentEdits?.decoderIdentity == request.snapshot.decoderIdentity && model.selectedSaveError == nil
+    init(_ title: String, id: String, canApply: Bool = true, cancel: @escaping () -> Void,
+         apply: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.title = title; self.id = id; self.canApply = canApply
+        self.cancel = cancel; self.apply = apply; self.content = content()
     }
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                if let frame {
-                    PixelView(frame: frame, sourceID: request.asset.id)
-                        .accessibilityLabel("Unsaved draft preview").accessibilityIdentifier("draft.pixels")
-                } else if let failure {
-                    ContentUnavailableView("Preview unavailable", systemImage: "photo", description: Text(failure))
-                } else { ProgressView("Rendering draft…") }
-            }
-            .navigationTitle("Draft Preview").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Back to Draft") { dismiss() }.accessibilityIdentifier("draft.back")
-                }
-            }
+        VStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                HStack { cancelButton; Spacer(minLength: 4); heading; Spacer(minLength: 4); applyButton }
+                VStack(spacing: 0) { heading; HStack { cancelButton; Spacer(); applyButton } }
+            }.padding(.horizontal, 12).padding(.vertical, 2)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) { content }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            }.accessibilityIdentifier("\(id).scroll")
         }
-        .preferredColorScheme(.dark)
-        .task { await render() }
-        .onChange(of: current) { _, valid in if !valid { dismiss() } }
-        .onChange(of: phase) { _, phase in if phase != .active { dismiss() } }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in dismiss() }
-        .onDisappear {
-            // Only cancel work we started on the idle shared worker, not a newer selection or export.
-            if rendering, current, model.canStartBatchExport, !model.isRendering { model.worker.cancel() }
-        }
+        .accessibilityAction(.escape, cancel)
+        .onAppear { headingFocused = true }
     }
 
-    private func render() async {
-        guard current, phase == .active, model.canStartBatchExport, !model.isRendering else {
-            failure = "Wait for the current edit to finish, then preview again."
-            return
-        }
-        rendering = true
-        defer { rendering = false }
-        do {
-            let result = try await model.worker.render(asset: request.asset, settings: request.recipe)
-            guard !Task.isCancelled, current, phase == .active else { return }
-            guard result.sourceRevision == request.snapshot.document.sourceRevision, result.renderVersion == request.snapshot.renderVersion else {
-                throw EditStorageError("The source changed. Reopen this image before previewing edits.")
-            }
-            frame = result.frame
-        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+    private var heading: some View {
+        Text(title).font(.headline).fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader).accessibilityFocused($headingFocused)
+    }
+
+    private var cancelButton: some View {
+        Button(action: cancel) { Text("Cancel").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }
+            .accessibilityIdentifier("\(id).cancel")
+    }
+
+    private var applyButton: some View {
+        Button("Apply", action: apply).buttonStyle(.borderedProminent).controlSize(.large).disabled(!canApply)
+            .accessibilityIdentifier("\(id).apply")
     }
 }

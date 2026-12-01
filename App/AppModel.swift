@@ -25,6 +25,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var isApplyingLook = false
     @Published var isTransferringRecipe = false
     @Published var cropSession: CropSession?
+    @Published private(set) var adjustment: AdjustmentSession?
+    @Published private(set) var adjustmentPreview: PreviewResult?
+    @Published private(set) var adjustmentStatus: String?
+    private var adjustmentRequests = LatestRequest<EditSettings>()
+    private var adjustmentRecipe: EditSettings?
+    private var renderedAdjustmentTicket: UInt64?
     @Published private var activeCropID: UUID?
     var isCropping: Bool { activeCropID != nil }
     @Published private(set) var isPreparingNoise = false
@@ -36,7 +42,7 @@ final class AppModel: ObservableObject {
     var canUndo: Bool { canEdit && history.canUndo }
     var canRedo: Bool { canEdit && history.canRedo }
     private var canEdit: Bool {
-        currentEdits != nil && selectedSaveError == nil && !selectionLoading && !isImporting && !isExporting && !isTransferringRecipe && !isBenchmarking
+        adjustment == nil && currentEdits != nil && selectedSaveError == nil && !selectionLoading && !isImporting && !isExporting && !isTransferringRecipe && !isBenchmarking
     }
     private var selectionRevision: UInt64 = 0
     private var disabledFilm: [String: JSONValue]?
@@ -91,6 +97,7 @@ final class AppModel: ObservableObject {
         guard !isExporting, !isTransferringRecipe, !isBenchmarking,
               selectedID != id || frame == nil else { return }
         clearCrop()
+        clearAdjustment()
         if selectedID != id { history = EditHistory() }
         flushEdits()
         selectedID = id
@@ -218,9 +225,13 @@ final class AppModel: ObservableObject {
         guard canEdit else { return }
         var changed = settings
         update(&changed)
-        guard changed.fields != settings.fields else { return }
+        commitSettings(changed)
+    }
+
+    private func commitSettings(_ changed: EditSettings, preview: PreviewResult? = nil) {
+        guard canEdit, changed.fields != settings.fields else { return }
         history.record(settings)
-        applySettings(changed)
+        applySettings(preview?.recipe ?? changed, preview: preview)
     }
 
     func groupSliderEdits(_ editing: Bool) { history.groupSliderEdits(editing) }
@@ -235,7 +246,7 @@ final class AppModel: ObservableObject {
         applySettings(next)
     }
 
-    private func applySettings(_ value: EditSettings) {
+    private func applySettings(_ value: EditSettings, preview: PreviewResult? = nil) {
         guard let asset = selectedAsset, var snapshot = currentEdits else { return }
         if settings.fields["x3iSource"] != value.fields["x3iSource"] { worker.cancel() }
         settings = value
@@ -248,13 +259,17 @@ final class AppModel: ObservableObject {
             catch { return }
             await savePendingEdits()
         }
-        requestPreview()
+        if let preview {
+            requests.cancel()
+            display(preview)
+        } else { requestPreview() }
     }
 
     func setActive(_ value: Bool) {
         guard active != value else { return }
         active = value
         if !value {
+            if adjustment?.kind == .neutral { clearAdjustment() } else { adjustmentRequests.cancel() }
             flushEdits()
             requests.cancel()
             if !isExporting && !isBenchmarking { worker.setActive(false) }
@@ -263,7 +278,10 @@ final class AppModel: ObservableObject {
             worker.setActive(true)
             if !isBenchmarking && !isExporting && !isTransferringRecipe {
                 if currentEdits == nil, selectedID != nil { select(selectedID) }
-                else { requestPreview() }
+                else {
+                    if let adjustmentRecipe { adjustmentRequests.submit(adjustmentRecipe) }
+                    requestPreview()
+                }
             }
         }
     }
@@ -282,6 +300,7 @@ final class AppModel: ObservableObject {
         batchExport.cancel()
         if isBenchmarking { benchmarkCancellationEvents.append("memoryWarning") }
         clearCrop()
+        clearAdjustment()
         requests.cancel()
         worker.releaseSession()
         frame = nil
@@ -297,6 +316,10 @@ final class AppModel: ObservableObject {
             return
         }
         requests.submit((asset, settings))
+        startPreviewPump()
+    }
+
+    private func startPreviewPump() {
         guard active, !isExporting, !isBenchmarking, !isTransferringRecipe, !isCropping else { return }
         guard !pumping else { return }
         pumping = true
@@ -306,7 +329,12 @@ final class AppModel: ObservableObject {
     private func drainPreviews() async {
         isRendering = true
         defer { pumping = false; isRendering = false; isPreparingNoise = false; renderingNoise = nil }
-        while active, !isExporting, !isBenchmarking, !isTransferringRecipe, !isCropping, let (revision, request) = requests.take() {
+        while active, !isExporting, !isBenchmarking, !isTransferringRecipe, !isCropping {
+            guard let (revision, request) = requests.take() else {
+                guard let session = adjustment, let (ticket, recipe) = adjustmentRequests.take() else { break }
+                await renderAdjustment(session, recipe: recipe, ticket: ticket)
+                continue
+            }
             renderingNoise = DenoiseSettings(recipe: request.1)
             isPreparingNoise = renderingNoise != preparedNoise
             status = isPreparingNoise ? "Applying noise reduction…" : "Rendering…"
@@ -314,11 +342,7 @@ final class AppModel: ObservableObject {
                 let result = try await worker.render(asset: request.0, settings: request.1)
                 if selectedID == request.0.id { preparedNoise = DenoiseSettings(recipe: result.recipe) }
                 guard active, requests.revision == revision, selectedID == request.0.id else { continue }
-                frame = result.frame
-                settings = result.recipe
-                currentEdits?.document.recipe = result.recipe
-                asShotTemperature = result.asShotTemperature
-                status = "\(result.frame.width) × \(result.frame.height) preview · \(Int(result.renderMilliseconds)) ms render"
+                display(result)
             } catch is CancellationError {
                 if isPreparingNoise { preparedNoise = nil }
                 continue
@@ -336,13 +360,89 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func display(_ result: PreviewResult) {
+        frame = result.frame
+        settings = result.recipe
+        currentEdits?.document.recipe = result.recipe
+        asShotTemperature = result.asShotTemperature
+        status = "\(result.frame.width) × \(result.frame.height) preview · \(Int(result.renderMilliseconds)) ms render"
+    }
+
+    var canBeginAdjustment: Bool { canEdit && canStartBatchExport && frame != nil }
+
+    func beginAdjustment(_ kind: AdjustmentSession.Kind) {
+        guard canBeginAdjustment, let asset = selectedAsset, let snapshot = currentEdits,
+              kind != .film || settings.film != nil else { return }
+        let session = AdjustmentSession(kind: kind, asset: asset, snapshot: snapshot)
+        guard session.matches(snapshot, selectedID: selectedID) else { return }
+        adjustment = session
+        // The neutral sampler needs the normalized recipe and its exact fitted frame, even before a control moves.
+        if kind == .neutral { previewAdjustment(session) { _ in } }
+    }
+
+    func previewAdjustment(_ session: AdjustmentSession, change: (inout EditSettings) -> Void) {
+        guard session.isCurrent(in: self) else { return }
+        var recipe = session.snapshot.document.recipe
+        change(&recipe)
+        adjustmentRecipe = recipe
+        adjustmentRequests.submit(recipe)
+        adjustmentStatus = "Rendering draft…"
+        startPreviewPump()
+    }
+
+    private func renderAdjustment(_ session: AdjustmentSession, recipe: EditSettings, ticket: UInt64) async {
+        func current() -> Bool { session.isCurrent(in: self) && adjustmentRequests.revision == ticket }
+        guard current() else { return }
+        do {
+            let result = try await worker.render(asset: session.asset, settings: recipe)
+            guard current() else { return }
+            guard result.sourceRevision == session.snapshot.document.sourceRevision, result.renderVersion == session.snapshot.renderVersion else {
+                endAdjustment(session)
+                message = "The source changed. Reopen this photo before editing it."
+                return
+            }
+            // Never publish a draft to settings, the committed frame, history, or the save queue.
+            adjustmentPreview = result
+            renderedAdjustmentTicket = ticket
+            adjustmentStatus = session.kind == .neutral ? "Choose a neutral midtone." : "Unsaved draft · \(Int(result.renderMilliseconds)) ms render"
+        } catch {
+            guard current() else { return }
+            adjustmentPreview = nil
+            adjustmentStatus = "Draft preview unavailable: \(error.localizedDescription)"
+        }
+    }
+
+    func applyAdjustment(_ session: AdjustmentSession, change: (inout EditSettings) -> Void) {
+        guard session.isCurrent(in: self) else { return }
+        var committed = settings
+        change(&committed)
+        // Use already-rendered pixels only for this exact input, never an earlier slider value.
+        let preview = renderedAdjustmentTicket == adjustmentRequests.revision && committed.fields == adjustmentRecipe?.fields ? adjustmentPreview : nil
+        clearAdjustment()
+        commitSettings(committed, preview: preview)
+    }
+
+    func endAdjustment(_ session: AdjustmentSession) {
+        if adjustment?.id == session.id { clearAdjustment() }
+    }
+
+    private func clearAdjustment() {
+        guard adjustment != nil else { return }
+        adjustmentRequests.cancel()
+        adjustment = nil
+        adjustmentPreview = nil
+        adjustmentStatus = nil
+        adjustmentRecipe = nil
+        renderedAdjustmentTicket = nil
+    }
+
     func openDocument(_ url: URL) {
         guard ImageSourceTypes.supports(url) else {
             message = "This file format is not supported."
             return
         }
-        guard !isExporting, !isTransferringRecipe, !isBenchmarking else {
-            message = "Finish the current operation, then open the image again."
+        guard adjustment == nil, !isExporting, !isTransferringRecipe, !isBenchmarking else {
+            message = "Finish the current edit or operation, then open the image again."
             return
         }
         incomingDocuments.append(url)
@@ -367,7 +467,7 @@ final class AppModel: ObservableObject {
     }
 
     func runImport(_ operation: @escaping @MainActor () async throws -> Void) {
-        guard !isImporting, !isExporting, !isTransferringRecipe, !isBenchmarking else { return }
+        guard adjustment == nil, !isImporting, !isExporting, !isTransferringRecipe, !isBenchmarking else { return }
         isImporting = true
         importProgress = "Preparing import…"
         importTask = Task {
@@ -692,6 +792,7 @@ final class AppModel: ObservableObject {
 
     private func showSaveError(_ error: Error, asset: ImportedAsset) {
         let first = saveErrors[asset.id] == nil
+        if adjustment?.asset.id == asset.id { clearAdjustment() }
         saveErrors[asset.id] = error.localizedDescription
         if first { message = "Edits for \(asset.name) could not be saved. Your current edits remain in memory. \(error.localizedDescription)" }
     }

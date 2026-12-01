@@ -2,14 +2,13 @@ import SwiftUI
 
 struct FilmEditor: View {
     @ObservedObject var model: AppModel
-    let sourceID: UUID
+    let session: AdjustmentSession
     let catalog: FilmCatalog
-    @Environment(\.dismiss) private var dismiss
     @State private var draft: FilmDraft
 
-    init(model: AppModel, sourceID: UUID, recipe: EditSettings, catalog: FilmCatalog) {
-        self.model = model; self.sourceID = sourceID; self.catalog = catalog
-        _draft = State(initialValue: FilmDraft(recipe: recipe, defaults: catalog.defaultFilm))
+    init(model: AppModel, session: AdjustmentSession, catalog: FilmCatalog) {
+        self.model = model; self.session = session; self.catalog = catalog
+        _draft = State(initialValue: FilmDraft(recipe: session.snapshot.document.recipe, defaults: catalog.defaultFilm))
     }
 
     private var monochrome: Bool {
@@ -40,68 +39,51 @@ struct FilmEditor: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Text("Film simulation is experimental. Previews can take longer. Changes apply when you tap Apply.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if !draft.isEnabled {
-                        Text("Enable Film in the editor to use these controls.").accessibilityIdentifier("film.disabled")
-                    }
-                }
-                Group {
-                    Section("Film and paper") {
-                        control("Film exposure (EV)", key: "evFilm", range: -3...3, step: 0.05)
-                        toggle("Scan negative directly", key: "negative")
-                        if !draft.flag("negative") {
-                            Picker("Paper", selection: Binding(get: { Int(draft.number("paper")) }, set: { draft.set("paper", .integer(Int64($0))) })) {
-                                ForEach(catalog.papers) { Text($0.name).tag($0.index) }
-                            }.accessibilityIdentifier("film.paper")
-                            Toggle("Automatic paper exposure", isOn: Binding(get: { draft.autoPaper }, set: { draft.set("evPaper", $0 ? .null : .number(0)) }))
-                                .accessibilityIdentifier("film.autoPaper")
-                            if !draft.autoPaper { control("Paper exposure (EV)", key: "evPaper", range: -6...6, step: 0.05) }
-                            Text("More paper exposure darkens the print.").font(.caption).foregroundStyle(.secondary)
-                            control("Paper gamma", key: "gammaPaper", range: 0.5...2, step: 0.01)
-                            if !monochrome {
-                                control("Paper magenta filtration", key: "tuneM", range: -1...1, step: 0.01)
-                                control("Paper yellow filtration", key: "tuneY", range: -1...1, step: 0.01)
-                            }
-                        }
-                        control("Film gamma", key: "gammaFilm", range: 0.5...2, step: 0.01)
-                        if !monochrome { control("Couplers", key: "couplers", range: 0...1, step: 0.01) }
-                    }
-                    grainSection
-                    halationSection
-                    Section {
-                        Button("Reset advanced film controls") { draft.reset() }.accessibilityIdentifier("film.reset")
-                        Text("Reset keeps the film stock, calibration and random seed. It restores native grain and halation parameters.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }.disabled(!draft.isEnabled)
-            }.accessibilityIdentifier("film.scroll")
-            .navigationTitle("Advanced film").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    DraftPreviewButton(model: model, sourceID: sourceID, apply: draft.apply(to:)).disabled(!draft.isEnabled || model.settings.film == nil)
-                }
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.accessibilityIdentifier("film.cancel")
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Apply") {
-                        if model.selectedID == sourceID { model.changeSettings { draft.apply(to: &$0) } }
-                        dismiss()
-                    }.disabled(!draft.isEnabled || model.settings.film == nil || model.selectedSaveError != nil).accessibilityIdentifier("film.apply")
+        InspectorPanel("Advanced film", id: "film", canApply: draft.isEnabled && model.settings.film != nil && model.selectedSaveError == nil,
+                       cancel: { model.endAdjustment(session) },
+                       apply: { model.applyAdjustment(session, change: draft.apply(to:)) }) {
+            StudioGroup(title: nil) {
+                Text("Experimental film previews can take longer. Changes preview on the photo. Tap Apply to keep them.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !draft.isEnabled {
+                    Text("Enable Film in the editor to use these controls.").accessibilityIdentifier("film.disabled")
                 }
             }
+            Group {
+                StudioGroup(title: "Film and paper") {
+                    control("Film exposure (EV)", key: "evFilm", range: -3...3, step: 0.05)
+                    toggle("Scan negative directly", key: "negative")
+                    if !draft.flag("negative") {
+                        Picker("Paper", selection: Binding(get: { Int(draft.number("paper")) }, set: { draft.set("paper", .integer(Int64($0))) })) {
+                            ForEach(catalog.papers) { Text($0.name).tag($0.index) }
+                        }.pickerStyle(.menu).accessibilityIdentifier("film.paper")
+                        Toggle("Automatic paper exposure", isOn: Binding(get: { draft.autoPaper }, set: { draft.set("evPaper", $0 ? .null : .number(0)) }))
+                            .accessibilityIdentifier("film.autoPaper")
+                        if !draft.autoPaper { control("Paper exposure (EV)", key: "evPaper", range: -6...6, step: 0.05) }
+                        Text("More paper exposure darkens the print.").font(.caption).foregroundStyle(.secondary)
+                        control("Paper gamma", key: "gammaPaper", range: 0.5...2, step: 0.01)
+                        if !monochrome {
+                            control("Paper magenta filtration", key: "tuneM", range: -1...1, step: 0.01)
+                            control("Paper yellow filtration", key: "tuneY", range: -1...1, step: 0.01)
+                        }
+                    }
+                    control("Film gamma", key: "gammaFilm", range: 0.5...2, step: 0.01)
+                    if !monochrome { control("Couplers", key: "couplers", range: 0...1, step: 0.01) }
+                }
+                grainSection
+                halationSection
+                StudioGroup(title: nil) {
+                    Button("Reset advanced film controls") { draft.reset() }.accessibilityIdentifier("film.reset")
+                    Text("Reset keeps the film stock, calibration and random seed. It restores native grain and halation parameters.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.disabled(!draft.isEnabled)
         }
-        // The long form needs the full height on iPhone. Cancel and Apply are the only ways to leave the draft.
-        .presentationDetents([.large])
-        .interactiveDismissDisabled()
+        .onChange(of: draft.fields) { model.previewAdjustment(session, change: draft.apply(to:)) }
     }
 
     private var grainSection: some View {
-        Section("Grain") {
+        StudioGroup(title: "Grain") {
             toggle("Grain", key: "grain")
             if draft.hasNative("grain") {
                 if draft.flag("grain") {
@@ -129,7 +111,7 @@ struct FilmEditor: View {
     }
 
     private var halationSection: some View {
-        Section("Halation") {
+        StudioGroup(title: "Halation") {
             toggle("Halation", key: "halation")
             if draft.hasNative("halation") {
                 if draft.flag("halation") {
