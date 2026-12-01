@@ -21,6 +21,15 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(LibraryQuery().apply(assets) { $0.isDNG }.map(\.name), ["img_2.dng"])
     }
 
+    func testRawAndEditedBadgesAreIndependent() {
+        for ext in ["X3F", "x3i", "dng", "arw", "nef", "jpg", "HEIC", "png", "tiff"] {
+            let photo = asset("Test.\(ext)", ext, 0)
+            let raw = ["X3F", "x3i", "dng", "arw", "nef"].contains(ext)
+            XCTAssertEqual(ThumbnailBadges(asset: photo, editedIDs: [UUID()]).spoken, raw ? "RAW" : "", ext)
+            XCTAssertEqual(ThumbnailBadges(asset: photo, editedIDs: [photo.id]).spoken, raw ? "RAW, Edited" : "Edited", ext)
+        }
+    }
+
     func testSelectAllAndExportUseOnlyVisibleImages() {
         let library = [asset("a.dng", "dng", 4), asset("b.x3f", "x3f", 3), asset("c.dng", "dng", 2), asset("d.jpg", "jpg", 1)]
         let visible = LibraryQuery(kind: .dng).apply(library)

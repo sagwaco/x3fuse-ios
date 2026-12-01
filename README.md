@@ -43,7 +43,12 @@ Node, Vite, and Tauri are not required. Rebuild the framework after engine chang
   drop original files from Files onto the library grid. If a provider offers
   only a rendition or a link, use the Files picker instead.
 - Browse thumbnails, search filenames, sort, and filter by type. Long-press a tile
-  to pick, reject, or rate it. Flags and stars are independent of edit recipes.
+  to pick, reject, or rate it. A thumbnail shows **R** for a RAW original and
+  **E** for saved edits. Both can appear together. Opening, rating or flagging
+  a photo does not count as editing. In Photos, **E** can also indicate an edit
+  made in Photos itself (on iOS 17, Photos also counts camera adjustments).
+  For older X3Fuse recipes without recorded source defaults, the grid shows
+  only edits it can establish without opening the original.
   Use Select for a batch, or More → Export All. To free device storage,
   long-press an import and confirm **Remove Imported Copy**. This removes its
   local original, recipe and marks, not the camera-card file, Photos asset, or
@@ -61,19 +66,26 @@ Supported inputs are X3F, X3I, supported DNG and Apple-supported camera RAW
 defaults to its middle exposure. Explicit SFD merging is restricted to measured
 layouts **and** sufficient available process memory; see [SFD limits](docs/SFD.md).
 
-Edit exposure, white balance, light, and color with native controls. Enable film
-and choose a stock. New photos start with film disabled. Use Crop for corner handles,
-aspect presets, and precise position/size controls. Curve, HSL, grading and film
-sheets offer **Preview Draft** to render a change without saving it. Return to
-the controls, then Apply or Cancel. Cancelling keeps the saved edit unchanged. Rotate left or right in
-quarter turns. The curve editor supports master, red, green, and blue channels.
-Add, move, or remove points with touch or the point controls.
+Tap **Crop** in the toolbar for the full-screen workspace. Drag a corner, move
+the selection, choose an aspect ratio, or use **Precise** for numerical control.
+Rotate, straighten and correct perspective in the same draft. **Done** applies
+the whole composition as one undoable edit; **Cancel** leaves it unchanged.
 
-Use Camera matching to select a Sigma color mode from the profiles embedded in
-that Merrill or Quattro file. Selecting a camera profile disables film. Turning
-Film back on restores its saved settings, including custom paper and negative
-scan. Selecting a different film stock applies that stock's defaults through the
-shared renderer. Other edits are preserved.
+In **Film**, browse color or black-and-white stocks. Tapping a stock applies its
+defaults immediately and renders it on the photo. Print or film scan, paper,
+grain and halation stay in a draft until you tap **Apply**. New photos start
+with film off. Turning film off and on while the same photo stays open restores
+its previous film settings.
+
+On a Sigma original, open **X3F** or **X3I** for that file's camera color modes,
+X3 Fill Light, neutral white-balance sampler and full-spectrum controls. Choosing
+a camera profile turns off film while preserving unrelated edits. These Sigma
+controls are not offered on DNG or ordinary photos.
+
+Curve, HSL, grading and advanced film sheets offer **Preview Draft** to see a
+change without saving it. Return to the controls, then Apply or Cancel. The
+curve editor supports master, red, green, and blue channels. Add, move or remove
+points with touch or the point controls.
 
 Use HSL to change hue, saturation, and luminance for eight color bands. Color grading
 has separate shadows, midtones, and highlights wheels, plus blending and balance.

@@ -2,12 +2,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum StudioTool: String, CaseIterable {
-    case light = "Light", color = "Color", looks = "Looks", frame = "Frame", detail = "Detail"
+    case light = "Light", color = "Color", film = "Film", raw = "RAW", frame = "Frame", detail = "Detail"
     var symbol: String {
         switch self {
         case .light: "sun.max"
         case .color: "paintpalette"
-        case .looks: "film"
+        case .film: "film.stack"
+        case .raw: "square.3.layers.3d"
         case .frame: "crop.rotate"
         case .detail: "circle.lefthalf.filled"
         }
@@ -33,9 +34,15 @@ struct EditorView: View {
     @State private var discardAssetID: UUID?
 
     private var sigma: Bool { model.selectedAsset?.isSigmaRAW == true }
+    private var tools: [StudioTool] { StudioTool.allCases.filter { $0 != .raw || sigma } }
+    private func title(for entry: StudioTool) -> String {
+        guard entry == .raw, let asset = model.selectedAsset else { return entry.rawValue }
+        return (asset.sourceName as NSString).pathExtension.uppercased()
+    }
     private var exportLimited: Bool { model.imageInfo?.canExportFullResolution == false }
     private var busy: Bool { model.isExporting || model.isBenchmarking || model.isTransferringRecipe || model.isApplyingLook || model.isImporting }
-    private var editsLocked: Bool { busy || model.selectionLoading || model.currentEdits == nil || model.selectedSaveError != nil }
+    private var editsLocked: Bool { busy || model.isCropping || model.selectionLoading || model.currentEdits == nil || model.selectedSaveError != nil }
+    private var canOpenCrop: Bool { !editsLocked && sheet == nil && !importingSidecar && pendingSidecar == nil && model.canStartBatchExport }
     private let surface = Color(white: 0.095)
 
     var body: some View {
@@ -48,7 +55,7 @@ struct EditorView: View {
                         if proxy.size.height >= 470 && model.assets.count > 1 { filmstrip.frame(height: 60) }
                     }
                     Divider()
-                    inspector.frame(width: min(365, max(284, proxy.size.width * 0.35)))
+                    inspector.frame(width: min(365, max(296, proxy.size.width * 0.35)))
                 }
             } else {
                 VStack(spacing: 0) {
@@ -60,6 +67,9 @@ struct EditorView: View {
         }
         .background(.black)
         .onChange(of: scope) { showingHistogram = true }
+        .onChange(of: sigma) { _, supportsRAWTools in
+            if !supportsRAWTools && tool == .raw { tool = .film }
+        }
         .preferredColorScheme(.dark)
         .navigationTitle(model.selectedAsset?.name ?? "Darkroom")
         .navigationBarTitleDisplayMode(.inline)
@@ -69,10 +79,12 @@ struct EditorView: View {
                     .disabled(editsLocked || !model.canUndo).accessibilityIdentifier("editor.undo")
                 Button { model.redoEdit() } label: { Label("Redo edit", systemImage: "arrow.uturn.forward") }
                     .disabled(editsLocked || !model.canRedo).accessibilityIdentifier("editor.redo")
-                actionsMenu
+                Button(action: openCrop) { Label("Crop", systemImage: "crop") }
+                    .disabled(!canOpenCrop).accessibilityIdentifier("editor.cropShortcut")
+                actionsMenu.disabled(model.isCropping)
             }
         }
-        .sheet(item: $model.cropSession, onDismiss: { model.endCrop() }) { session in
+        .fullScreenCover(item: $model.cropSession) { session in
             CropEditor(model: model, session: session)
         }
         .sheet(item: $sheet) { panel in
@@ -174,12 +186,14 @@ struct EditorView: View {
                 LazyHStack(spacing: 5) {
                     ForEach(model.assets) { asset in
                         let selected = asset.id == model.selectedID
+                        let badges = ThumbnailBadges(asset: asset, editedIDs: model.editedAssetIDs)
                         Button { model.select(asset.id) } label: {
-                            AssetThumbnail(asset: asset).frame(width: 64, height: 48).clipped()
+                            AssetThumbnail(asset: asset, root: model.library.root).frame(width: 64, height: 48).clipped()
+                                .overlay(alignment: .topLeading) { badges }
                                 .clipShape(.rect(cornerRadius: 5))
                                 .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 3) }
                         }
-                        .buttonStyle(.plain).id(asset.id).accessibilityLabel(asset.name)
+                        .buttonStyle(.plain).id(asset.id).accessibilityLabel(asset.name).accessibilityValue(badges.spoken)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityIdentifier("editor.thumbnail.\(asset.id)")
                     }
@@ -222,20 +236,20 @@ struct EditorView: View {
         VStack(spacing: 0) {
             if typeSize.isAccessibilitySize {
                 Picker("Adjustment tools", selection: $tool) {
-                    ForEach(StudioTool.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(tools, id: \.self) { Text(title(for: $0)).tag($0) }
                 }.pickerStyle(.menu).accessibilityIdentifier("editor.tools")
             } else {
                 HStack(spacing: 2) {
-                    ForEach(StudioTool.allCases, id: \.self) { entry in
+                    ForEach(tools, id: \.self) { entry in
                         Button { tool = entry } label: {
                             VStack(spacing: 4) {
                                 Image(systemName: entry.symbol).font(.body.weight(.medium))
-                                Text(entry.rawValue).font(.caption2.weight(.semibold))
+                                Text(title(for: entry)).font(.caption2.weight(.semibold)).lineLimit(1)
                             }
                             .frame(maxWidth: .infinity, minHeight: 46)
-                            .foregroundStyle(entry == tool ? Color.primary : .secondary)
-                            .background(entry == tool ? Color.white.opacity(0.12) : .clear, in: .rect(cornerRadius: 8))
-                        }.buttonStyle(.plain).accessibilityLabel(entry.rawValue)
+                            .foregroundStyle(entry == tool ? Color.accentColor : .secondary)
+                            .background(entry == tool ? Color.accentColor.opacity(0.13) : .clear, in: .rect(cornerRadius: 8))
+                        }.buttonStyle(.plain).accessibilityLabel(title(for: entry))
                             .accessibilityAddTraits(entry == tool ? .isSelected : [])
                             .accessibilityIdentifier("editor.tool.\(entry.rawValue.lowercased())")
                     }
@@ -259,7 +273,8 @@ struct EditorView: View {
                         switch tool {
                         case .light: lightControls
                         case .color: colorControls
-                        case .looks: lookControls
+                        case .film: FilmStudioPanel(model: model, openAdvanced: { sheet = .film }).id(model.selectedID)
+                        case .raw: if sigma { SigmaStudioPanel(model: model).id(model.selectedID) }
                         case .frame: geometryControls
                         case .detail: DetailControls(model: model).id(model.selectedID).accessibilityIdentifier("editor.detail")
                         }
@@ -311,32 +326,12 @@ struct EditorView: View {
         }
     }
 
-    @ViewBuilder private var lookControls: some View {
-        if sigma, let profiles = model.imageInfo?.cameraProfiles, !profiles.isEmpty {
-            Menu {
-                ForEach(profiles) { profile in
-                    Button(profile.name) { model.selectCameraProfile(profile.id) }.accessibilityIdentifier("editor.cameraMatching.\(profile.id)")
-                }
-            } label: {
-                LabeledContent("Camera matching", value: cameraMatchingName(profiles)).padding(.vertical, 8)
-            }.accessibilityLabel("Camera matching").accessibilityValue(cameraMatchingName(profiles)).accessibilityIdentifier("editor.cameraMatching")
-            Divider()
-        }
-        Toggle("Film simulation", isOn: Binding(get: { model.settings.film != nil }, set: { model.setFilmEnabled($0) }))
-            .accessibilityIdentifier("editor.filmEnabled")
-        if model.settings.film != nil, let catalog = model.imageInfo?.catalog {
-            Picker("Film stock", selection: Binding(get: { model.settings.filmStock ?? 0 }, set: { model.selectFilm($0) })) {
-                ForEach(catalog.films) { stock in Text(stock.name).tag(stock.index) }
-            }.accessibilityIdentifier("editor.filmStock")
-            Text("Film simulation is experimental. Previews can take longer.").font(.caption).foregroundStyle(.secondary)
-        }
-        action("Advanced film", symbol: "film.stack", id: "filmAdvanced") { sheet = .film }
-        SensorControls(model: model)
-        X3ISourceControl(model: model)
+    private func openCrop() {
+        if canOpenCrop { model.beginCrop() }
     }
 
     @ViewBuilder private var geometryControls: some View {
-        action("Crop and aspect ratio", symbol: "crop", id: "crop") { model.beginCrop() }
+        action("Crop workspace", symbol: "crop", id: "crop", openCrop).disabled(!canOpenCrop)
         HStack {
             Button { model.rotate(3) } label: { Label("Left", systemImage: "rotate.left") }
                 .accessibilityLabel("Rotate left").accessibilityIdentifier("editor.rotateLeft")
@@ -428,14 +423,6 @@ struct EditorView: View {
             .navigationTitle("Image info").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { sheet = nil } } }
         }
-    }
-
-    private func cameraMatchingName(_ profiles: [CameraProfile]) -> String {
-        if model.settings.film != nil { return "Film stock" }
-        if model.settings.fields["rawColor"] != nil && model.settings.fields["rawColor"] != .null { return "Full spectrum" }
-        if model.settings.fields["monochrome"] != nil && model.settings.fields["monochrome"] != .null { return "Monochrome" }
-        let id = model.settings.fields["cameraProfile"] ?? .string("Standard")
-        return profiles.first { .string($0.id) == id }?.name ?? "Imported profile"
     }
 
     private func action(_ title: String, symbol: String, id: String, _ perform: @escaping () -> Void) -> some View {

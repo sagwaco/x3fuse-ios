@@ -19,6 +19,13 @@ final class PhotoImportTests: XCTestCase {
         XCTAssertThrowsError(try selectedIndex([rendered]))
     }
 
+    func testRAWBadgeRecognizesOriginalsNotRenditions() {
+        let renderedRAW = PhotoOriginal(kind: .fullSizePhoto, filename: "edited.dng", typeIdentifier: UTType.rawImage.identifier)
+        let mislabeled = PhotoOriginal(kind: .alternatePhoto, filename: "camera.dng", typeIdentifier: UTType.jpeg.identifier)
+        XCTAssertFalse([jpeg, rendered, renderedRAW, mislabeled].contains(where: \.isRawOriginal))
+        XCTAssertTrue([jpeg, raw].contains(where: \.isRawOriginal), "A RAW+JPEG capture gets R even when the RAW is the alternate.")
+    }
+
     func testMultipleRAWOriginalsAreAmbiguousInEitherOrder() {
         let primary = PhotoOriginal(kind: .photo, filename: "primary.DNG", typeIdentifier: UTType.rawImage.identifier)
         XCTAssertThrowsError(try selectedIndex([primary, raw]))
@@ -42,6 +49,7 @@ final class PhotoImportTests: XCTestCase {
         let oldFileImport = copy(nil), edited = copy("photo-a"), olderCopy = copy("photo-a"), other = copy("photo-b")
         let matches = savedPhotoCopies(for: ["photo-a", "unseen"], in: [oldFileImport, other, edited, olderCopy])
         XCTAssertEqual(matches, ["photo-a": edited])
+        XCTAssertEqual(savedPhotoCopies(in: [oldFileImport, other, edited, olderCopy]), ["photo-a": edited, "photo-b": other])
         XCTAssertTrue(savedPhotoCopies(for: ["photo-a"], in: [oldFileImport]).isEmpty)
     }
 

@@ -1,6 +1,6 @@
 # X3I Super Fine Detail on iOS
 
-The editor still opens an X3I on its **middle exposure** (median shutter, not the middle directory index). Existing native recipes omit `x3iSource` and keep the same identity, pixels and render version. **Looks → Super Fine Detail → Merge exposures** explicitly sets `x3iSource: "merge"`. The shared `x3f-core 0.4.0` scene preparer then merges the exposures; previews and rendered JPEG/TIFF use that scene. The middle setting serializes away again. An explicitly imported or previously saved merged recipe is not silently rendered as middle.
+The editor still opens an X3I on its **middle exposure** (median shutter, not the middle directory index). Existing native recipes omit `x3iSource` and keep the same identity, pixels and render version. **X3I → Super Fine Detail → Merge** explicitly sets `x3iSource: "merge"`. The shared `x3f-core 0.4.0` scene preparer then merges the exposures; previews and rendered JPEG/TIFF use that scene. The middle setting serializes away again. An explicitly imported or previously saved merged recipe is not silently rendered as middle.
 
 This does **not** change original conversions: original DNG/TIFF use the middle exposure, not edited or merged pixels. It does not extract temporary X3Fs or modify the source. `SceneLinearOptions.highlight_recovery` applies to the middle exposure; the merge keeps extended highlights. The core default does not apply post-merge sensor denoise.
 

@@ -9,6 +9,11 @@ enum ImageSourceTypes {
 
     static func isSigma(_ url: URL) -> Bool { ["x3f", "x3i"].contains(url.pathExtension.lowercased()) }
 
+    static func isRAW(filenameExtension ext: String) -> Bool {
+        let ext = ext.lowercased()
+        return ["dng", "x3f", "x3i"].contains(ext) || UTType(filenameExtension: ext)?.conforms(to: .rawImage) == true
+    }
+
     static func decoderPrefix(for url: URL) -> String? {
         if url.pathExtension.lowercased() == "dng" { return "apple-raw-v1" }
         guard let type = UTType(filenameExtension: url.pathExtension.lowercased()) else { return nil }

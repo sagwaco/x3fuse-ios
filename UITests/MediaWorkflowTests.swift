@@ -42,6 +42,11 @@ final class MediaWorkflowTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["export.share"].waitForExistence(timeout: 60), app.debugDescription)
 
         reopen(app, name: name, expectedExposure: changed)
+        app.terminate()
+        app.launch()
+        app.tabBars.buttons["Photos"].tap()
+        let linked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Edited in X3Fuse"), object: original)
+        XCTAssertEqual(XCTWaiter.wait(for: [linked], timeout: 15), .completed, "Show E on the exact linked Photos original.")
     }
 
     func testFilesPickerImportsFromOnMyIPhone() throws {
@@ -57,6 +62,9 @@ final class MediaWorkflowTests: XCTestCase {
         if !editor.waitForExistence(timeout: 4), open.exists, open.isHittable { open.tap() }
         XCTAssertTrue(editor.waitForExistence(timeout: 30), app.debugDescription)
         waitForEnabled(app.sliders["editor.exposure"])
+        app.terminate()
+        app.launch()
+        _ = libraryTile(app, name: "\(stem).jpg", value: "JPG")
     }
 
     func testFolderPickerImportsRealSigmaRAW() throws {
@@ -71,6 +79,10 @@ final class MediaWorkflowTests: XCTestCase {
         let bar = app.navigationBars.matching(NSPredicate(format: "identifier ENDSWITH[c] '.x3f' OR label ENDSWITH[c] '.x3f'")).firstMatch
         XCTAssertTrue(bar.waitForExistence(timeout: 60), app.debugDescription)
         let name = try XCTUnwrap([bar.identifier, bar.label].first { $0.lowercased().hasSuffix(".x3f") })
+        waitForRenderedPreview(app)
+        app.terminate()
+        app.launch()
+        libraryTile(app, name: name, value: "X3F, RAW").tap()
         waitForRenderedPreview(app)
         let changed = try changeExposure(app)
         waitForRenderedPreview(app)
@@ -110,12 +122,23 @@ final class MediaWorkflowTests: XCTestCase {
     private func reopen(_ app: XCUIApplication, name: String, expectedExposure: String) {
         app.terminate()
         app.launch()
-        let tile = app.buttons["library.asset.\(name)"]
-        XCTAssertTrue(tile.waitForExistence(timeout: 15), app.debugDescription)
+        let isRaw = name.lowercased().hasSuffix(".x3f")
+        let tile = libraryTile(app, name: name, value: isRaw ? "X3F, RAW, Edited" : "JPG, Edited")
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = isRaw ? "RAW and edited badges" : "Saved edit badge"
+        capture.lifetime = .keepAlways
+        add(capture)
         tile.tap()
         let exposure = app.sliders["editor.exposure"]
         waitForEnabled(exposure)
         XCTAssertEqual(exposure.value as? String, expectedExposure, "The edited exposure should survive a fresh launch")
+    }
+
+    private func libraryTile(_ app: XCUIApplication, name: String, value: String) -> XCUIElement {
+        let tile = app.buttons["library.asset.\(name)"]
+        let status = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND value == %@", value), object: tile)
+        XCTAssertEqual(XCTWaiter.wait(for: [status], timeout: 15), .completed, "Expected \(name) to announce \(value).")
+        return tile
     }
 
     private func waitForRenderedPreview(_ app: XCUIApplication) {

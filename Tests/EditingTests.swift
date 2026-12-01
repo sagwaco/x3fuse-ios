@@ -245,19 +245,46 @@ final class EditingTests: XCTestCase {
         {"crop":{"x":0.1,"y":0.2,"width":0.8,"height":0.7},"rotation":3,
          "straighten":7,"pitch":10,"yaw":-3,"exposure":1.2,"film":null,"seed":1234}
         """))
-        let asset = ImportedAsset(id: UUID(), name: "photo.x3f", sourceName: "source.x3f", importedAt: Date())
         let cameraCrop = CropRect(x: 0, y: 0.05, width: 1, height: 0.9)
-        let session = CropSession(asset: asset, recipe: original, cameraCrop: cameraCrop, imageSize: CGSize(width: 1200, height: 800))
-        let preview = try await engine.normalize(session.previewRecipe)
+        var draft = CropDraft(recipe: original)
+        var unchanged = original
+        draft.apply(to: &unchanged)
+        XCTAssertEqual(unchanged, original, "Opening and finishing an unchanged draft must not record an edit.")
+        draft.crop = cameraCrop; draft.straighten = 4.5; draft.rotation = 2; draft.pitch = -3; draft.yaw = 6
+        XCTAssertTrue(draft.isValid)
+        var context = original
+        draft.uncropped.apply(to: &context)
+        let preview = try await engine.normalize(context)
         XCTAssertEqual(preview.fields["crop"], .null)
         XCTAssertEqual(preview["straighten"], 0)
-        for key in ["rotation", "pitch", "yaw", "exposure", "seed"] { XCTAssertEqual(preview.fields[key], original.fields[key]) }
-        XCTAssertEqual(session.recipe.canonicalJSON, original.canonicalJSON, "A cancelled draft must not change the recipe.")
+        XCTAssertEqual(preview["rotation"], 2)
+        XCTAssertEqual(preview["pitch"], -3)
+        XCTAssertEqual(preview["yaw"], 6)
+        XCTAssertEqual(original["rotation"], 3, "Changing or rendering a draft must not edit its source.")
         var applied = original
-        applied.fields["crop"] = session.cameraCrop.json
-        let reset = try await engine.normalize(applied)
-        assertCrop(CropRect(recipe: reset), cameraCrop, accuracy: 1e-6)
-        for key in original.fields.keys where key != "crop" { XCTAssertEqual(reset.fields[key], original.fields[key], key) }
+        draft.apply(to: &applied)
+        let result = try await engine.normalize(applied)
+        assertCrop(CropRect(recipe: result), cameraCrop, accuracy: 1e-6)
+        XCTAssertEqual(result["straighten"], 4.5)
+        for key in ["rotation", "pitch", "yaw"] { XCTAssertEqual(result.fields[key], preview.fields[key]) }
+        for key in original.fields.keys where !["crop", "rotation", "straighten", "pitch", "yaw"].contains(key) {
+            XCTAssertEqual(result.fields[key], original.fields[key], key)
+        }
+    }
+
+    func testCropDraftRejectsInvalidGeometryBeforePreviewOrApply() {
+        let valid = CropDraft(recipe: EditSettings())
+        XCTAssertTrue(valid.isValid)
+        for (key, value) in [(\CropDraft.straighten, Double.nan), (\.straighten, -45.1), (\.pitch, 40.01), (\.yaw, -.infinity)] {
+            var invalid = valid; invalid[keyPath: key] = value
+            XCTAssertFalse(invalid.isValid)
+        }
+        var invalid = valid; invalid.rotation = 4
+        XCTAssertFalse(invalid.isValid)
+        for crop in [CropRect(x: .nan, y: 0, width: 1, height: 1), CropRect(x: 0, y: 0, width: 0, height: 1),
+                     CropRect(x: 0.5, y: 0, width: 0.6, height: 1)] {
+            invalid = valid; invalid.crop = crop; XCTAssertFalse(invalid.isValid)
+        }
     }
 
     func testCurveEditingKeepsPointsValidAndOtherChannelsUntouched() async throws {

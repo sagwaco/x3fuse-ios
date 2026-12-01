@@ -5,6 +5,7 @@ import os
 @MainActor
 final class AppModel: ObservableObject {
     @Published var assets: [ImportedAsset] = []
+    @Published private(set) var editedAssetIDs = Set<UUID>()
     @Published var selectedID: UUID?
     @Published var settings = EditSettings()
     @Published var frame: PixelFrame?
@@ -24,7 +25,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var isApplyingLook = false
     @Published var isTransferringRecipe = false
     @Published var cropSession: CropSession?
-    @Published private(set) var isCropping = false
+    @Published private var activeCropID: UUID?
+    var isCropping: Bool { activeCropID != nil }
     @Published private(set) var isPreparingNoise = false
     private var preparedNoise: DenoiseSettings?
     private var renderingNoise: DenoiseSettings?
@@ -46,6 +48,7 @@ final class AppModel: ObservableObject {
     private var pumping = false
     private var active = true
     private var loaded = false
+    private var editedIDsChangedDuringScan: Set<UUID>?
     @Published private(set) var selectionLoading = false
     @Published private var recoverableOpenFailure = false
     var canRecoverCopy: Bool { recoverableOpenFailure || selectedSaveError != nil }
@@ -64,6 +67,8 @@ final class AppModel: ObservableObject {
     func start() async {
         guard !loaded else { return }
         loaded = true
+        editedIDsChangedDuringScan = []
+        defer { editedIDsChangedDuringScan = nil }
         do {
             let stored = try await library.list()
             let known = Set(assets.map(\.id))
@@ -71,6 +76,13 @@ final class AppModel: ObservableObject {
             try await library.prepareDocuments()
             if ProcessInfo.processInfo.arguments.contains("--benchmark") {
                 await runBenchmark()
+                return
+            }
+            for start in stride(from: 0, to: stored.count, by: 16) {
+                let batch = stored[start..<min(start + 16, stored.count)]
+                let edited = await library.editedIDs(in: batch).subtracting(editedIDsChangedDuringScan ?? [])
+                if !edited.isSubset(of: editedAssetIDs) { editedAssetIDs.formUnion(edited) }
+                await Task.yield()
             }
         } catch { message = error.localizedDescription }
     }
@@ -78,6 +90,7 @@ final class AppModel: ObservableObject {
     func select(_ id: UUID?) {
         guard !isExporting, !isTransferringRecipe, !isBenchmarking,
               selectedID != id || frame == nil else { return }
+        clearCrop()
         if selectedID != id { history = EditHistory() }
         flushEdits()
         selectedID = id
@@ -112,7 +125,7 @@ final class AppModel: ObservableObject {
                 }
                 let loaded: LoadedEdits
                 do { loaded = try await library.loadEdits(asset) }
-                catch { recoverable = true; throw error }
+                catch { recoverable = true; updateEditedID(asset.id, edited: false); throw error }
                 let metadata = try await worker.prepare(asset: asset)
                 guard selectionRevision == selection else { return }
                 recoverable = loaded.data != nil
@@ -121,11 +134,12 @@ final class AppModel: ObservableObject {
                 let validated = try await worker.validateDocument(asset: asset, json: document.json, previous: nil)
                 guard selectionRevision == selection, selectedID == asset.id, edits.pending[asset.id] == nil else { return }
                 let snapshot = NativeEdits(assetID: asset.id, renderVersion: metadata.renderVersion, document: validated,
-                                           decoderIdentity: metadata.decoderIdentity)
+                                           decoderIdentity: metadata.decoderIdentity, sourceDefaults: metadata.defaultRecipe)
                 // Only a successful legacy migration writes on open. Viewing a current recipe must not rewrite it.
                 let migrating: Bool
                 if case .legacy = loaded.content { migrating = true } else { migrating = false }
-                try await library.acceptEdits(snapshot, asset: asset, replacing: loaded.data, persist: migrating)
+                let edited = try await library.acceptEdits(snapshot, asset: asset, replacing: loaded.data, persist: migrating)
+                updateEditedID(asset.id, edited: edited)
                 guard selectionRevision == selection else { return }
                 imageInfo = metadata
                 preparedNoise = DenoiseSettings(recipe: metadata.defaultRecipe)
@@ -140,6 +154,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard selectionRevision == selection else { return }
                 recoverableOpenFailure = recoverable
+                if recoverable && edits.pending[asset.id] == nil { updateEditedID(asset.id, edited: false) }
                 status = "Could not open this image. The original and saved edits are unchanged."
                 message = error.localizedDescription
             }
@@ -163,8 +178,10 @@ final class AppModel: ObservableObject {
                     document.recipe = try await self.worker.normalize(document.recipe)
                     document = try await self.worker.validateDocument(asset: copy, json: document.json, previous: nil)
                     let recovered = NativeEdits(assetID: copy.id, renderVersion: pending.renderVersion,
-                                                document: document, decoderIdentity: pending.decoderIdentity)
-                    try await self.library.acceptEdits(recovered, asset: copy, replacing: nil)
+                                                document: document, decoderIdentity: pending.decoderIdentity,
+                                                sourceDefaults: pending.sourceDefaults)
+                    let edited = try await self.library.acceptEdits(recovered, asset: copy, replacing: nil)
+                    self.updateEditedID(copy.id, edited: edited)
                 } catch {
                     throw EditStorageError("The original was copied, but its pending edits could not be recovered. They remain in memory. \(error.localizedDescription)")
                 }
@@ -264,6 +281,7 @@ final class AppModel: ObservableObject {
     func memoryWarning() {
         batchExport.cancel()
         if isBenchmarking { benchmarkCancellationEvents.append("memoryWarning") }
+        clearCrop()
         requests.cancel()
         worker.releaseSession()
         frame = nil
@@ -456,29 +474,64 @@ final class AppModel: ObservableObject {
     }
 
     func beginCrop() {
-        guard let asset = selectedAsset, let info = imageInfo, !isCropping else { return }
+        guard canStartBatchExport, canEdit, let asset = selectedAsset, let info = imageInfo,
+              info.width > 0, info.height > 0, let revision = currentEdits?.document.revision,
+              CropDraft(recipe: settings).isValid else { return }
         requests.cancel()
-        worker.cancel()
-        isCropping = true
-        cropSession = CropSession(asset: asset, recipe: settings, cameraCrop: CropRect(recipe: info.defaultRecipe),
-                                  imageSize: CGSize(width: info.width, height: info.height))
+        if !edits.saving { worker.cancel() }
+        let session = CropSession(asset: asset, recipe: settings, cameraCrop: CropRect(recipe: info.defaultRecipe),
+                                  imageSize: CGSize(width: info.width, height: info.height), selection: selectionRevision, revision: revision)
+        activeCropID = session.id
+        cropSession = session
     }
 
-    func cropPreview(_ session: CropSession) async throws -> PixelFrame {
-        guard selectedID == session.asset.id, isCropping else { throw CancellationError() }
-        return try await worker.render(asset: session.asset, settings: session.previewRecipe).frame
+    func cropPreview(_ session: CropSession, draft: CropDraft) async throws -> PixelFrame {
+        try Task.checkCancellation()
+        guard active, canEdit, !isApplyingLook, session.selection == selectionRevision, session.isCurrent(in: self),
+              draft.isValid else { throw CancellationError() }
+        // Supersede an old crop render, but never cancel another asset's save validation on the shared worker.
+        if session.rendering != nil, !edits.saving { worker.cancel() }
+        let ticket = UUID()
+        session.rendering = ticket
+        defer { if session.rendering == ticket { session.rendering = nil } }
+        var recipe = session.recipe
+        draft.apply(to: &recipe)
+        let result = try await withTaskCancellationHandler {
+            try await worker.render(asset: session.asset, settings: recipe)
+        } onCancel: {
+            Task { @MainActor in
+                guard session.rendering == ticket, session.selection == self.selectionRevision, session.isCurrent(in: self),
+                      self.active, self.canEdit, !self.isApplyingLook, !self.edits.saving else { return }
+                self.worker.cancel()
+            }
+        }
+        try Task.checkCancellation()
+        guard session.rendering == ticket, active, canEdit, !isApplyingLook,
+              session.selection == selectionRevision, session.isCurrent(in: self) else { throw CancellationError() }
+        guard result.sourceRevision == imageInfo?.sourceRevision, result.renderVersion == imageInfo?.renderVersion else {
+            throw EditStorageError("The source changed. Reopen this image before cropping.")
+        }
+        return result.frame
     }
 
-    func applyCrop(_ crop: CropRect, session: CropSession) {
-        guard selectedID == session.asset.id else { return }
-        changeSettings { $0.fields["crop"] = crop.json }
+    func applyCrop(_ draft: CropDraft, session: CropSession) -> Bool {
+        guard active, canEdit, !isApplyingLook, session.selection == selectionRevision, session.isCurrent(in: self), draft.isValid else { return false }
+        changeSettings { draft.apply(to: &$0) }
+        return true
     }
 
-    func endCrop() {
-        worker.cancel()
-        isCropping = false
-        cropSession = nil
+    func endCrop(_ session: CropSession) {
+        // SwiftUI may already have cleared the presentation item when onDisappear runs.
+        guard activeCropID == session.id else { return }
+        if session.selection == selectionRevision, selectedID == session.asset.id, canEdit, !isApplyingLook, !edits.saving { worker.cancel() }
+        clearCrop()
         if active { requestPreview() }
+    }
+
+    private func clearCrop() {
+        guard isCropping else { return }
+        activeCropID = nil
+        cropSession = nil
     }
 
     func applyDenoise(_ noise: DenoiseSettings) {
@@ -569,8 +622,10 @@ final class AppModel: ObservableObject {
                 }
                 let document = try snapshot.document.replacing(with: validated)
                 guard selectedID == asset.id else { return }
-                let imported = NativeEdits(assetID: asset.id, renderVersion: snapshot.renderVersion, document: document)
-                try await library.saveEdits(imported, asset: asset)
+                let imported = NativeEdits(assetID: asset.id, renderVersion: snapshot.renderVersion, document: document,
+                                           sourceDefaults: snapshot.sourceDefaults)
+                let edited = try await library.saveEdits(imported, asset: asset)
+                updateEditedID(asset.id, edited: edited)
                 history.record(settings)
                 currentEdits = imported
                 settings = document.recipe
@@ -623,9 +678,16 @@ final class AppModel: ObservableObject {
             if !asset.isSigmaRAW {
                 normalized.document = try await self.worker.validateDocument(asset: asset, json: normalized.document.json, previous: nil)
             }
-            try await self.library.saveEdits(normalized, asset: asset)
+            let edited = try await self.library.saveEdits(normalized, asset: asset)
+            self.updateEditedID(asset.id, edited: edited)
             if self.saveErrors[asset.id] != nil { self.saveErrors[asset.id] = nil }
         }, onError: { error, asset in self.showSaveError(error, asset: asset) })
+    }
+
+    func updateEditedID(_ id: UUID, edited: Bool) {
+        editedIDsChangedDuringScan?.insert(id)
+        guard edited != editedAssetIDs.contains(id) else { return }
+        if edited { editedAssetIDs.insert(id) } else { editedAssetIDs.remove(id) }
     }
 
     private func showSaveError(_ error: Error, asset: ImportedAsset) {
@@ -662,7 +724,8 @@ final class AppModel: ObservableObject {
             settings = metadata.defaultRecipe
             asShotTemperature = metadata.asShotTemperature
             let document = RecipeDocument(sourceRevision: metadata.sourceRevision, recipe: settings)
-            let snapshot = NativeEdits(assetID: asset.id, renderVersion: metadata.renderVersion, document: document)
+            let snapshot = NativeEdits(assetID: asset.id, renderVersion: metadata.renderVersion, document: document,
+                                       sourceDefaults: metadata.defaultRecipe)
             try await library.acceptEdits(snapshot, asset: asset, replacing: nil, persist: false)
             currentEdits = snapshot
             let result = try await worker.render(asset: asset, settings: settings)

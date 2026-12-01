@@ -17,11 +17,21 @@ final class EditingSmokeTests: XCTestCase {
         capture("Crop draft", app: app)
         let handle = app.descendants(matching: .any).matching(identifier: "crop.handle.2").firstMatch
         XCTAssertTrue(handle.exists)
+        // XCUI converts the hit frame into screen coordinates, which can round 44 points a few ulps down.
+        XCTAssertGreaterThanOrEqual(handle.frame.width, 44 - 1e-6)
+        XCTAssertGreaterThanOrEqual(handle.frame.height, 44 - 1e-6)
         let originalX = handle.frame.midX
         let start = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: -40, dy: -40)))
         XCTAssertLessThan(handle.frame.midX, originalX - 5)
         app.buttons["crop.reset"].tap()
+        app.buttons["crop.rotateRight"].tap()
+        let modes = app.segmentedControls["crop.tool"]
+        modes.buttons["Straighten"].tap()
+        let angle = app.sliders["crop.straighten"]
+        let initialAngle = try XCTUnwrap(angle.value as? String)
+        angle.adjust(toNormalizedSliderPosition: initialAngle.hasPrefix("-") ? 0.65 : 0.35)
+        XCTAssertNotEqual(angle.value as? String, initialAngle)
         app.buttons["crop.cancel"].tap()
         XCTAssertFalse(applyCrop.exists)
         XCTAssertTrue(app.descendants(matching: .any)["editor.preview"].firstMatch.waitForExistence(timeout: 30))
@@ -31,8 +41,29 @@ final class EditingSmokeTests: XCTestCase {
         waitUntilEnabled(applyCrop)
         app.buttons["crop.aspect"].tap()
         app.buttons["1:1"].tap()
+        modes.buttons["Straighten"].tap()
+        XCTAssertEqual(angle.value as? String, initialAngle, "Cancel must discard the whole draft.")
+        angle.adjust(toNormalizedSliderPosition: initialAngle.hasPrefix("-") ? 0.6 : 0.4)
+        modes.buttons["Perspective"].tap()
+        let yaw = app.sliders["crop.yaw"]
+        let initialYaw = try XCTUnwrap(yaw.value as? String)
+        yaw.adjust(toNormalizedSliderPosition: initialYaw.hasPrefix("-") ? 0.6 : 0.4)
+        waitUntilEnabled(applyCrop)
+        capture("Rendered perspective draft", app: app)
         applyCrop.tap()
         XCTAssertFalse(applyCrop.exists)
+
+        let undo = app.buttons["editor.undo"]
+        waitUntilEnabled(undo)
+        undo.tap()
+        let shortcut = app.buttons["editor.cropShortcut"]
+        waitUntilEnabled(shortcut)
+        shortcut.tap()
+        modes.buttons["Straighten"].tap()
+        XCTAssertEqual(angle.value as? String, initialAngle, "One undo must restore every geometry field.")
+        modes.buttons["Perspective"].tap()
+        XCTAssertEqual(yaw.value as? String, initialYaw)
+        app.buttons["crop.cancel"].tap()
 
         app.selectStudioTool("light")
         let curves = app.buttons["editor.curves"]

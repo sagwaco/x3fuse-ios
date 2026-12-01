@@ -95,7 +95,9 @@ struct FilmEditor: View {
                 }
             }
         }
-        .studioDraftSheet()
+        // The long form needs the full height on iPhone. Cancel and Apply are the only ways to leave the draft.
+        .presentationDetents([.large])
+        .interactiveDismissDisabled()
     }
 
     private var grainSection: some View {

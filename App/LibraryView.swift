@@ -89,6 +89,7 @@ struct LibraryView: View {
     @ObservedObject var model: AppModel
     @StateObject private var culling = LibraryCulling()
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var path: [LibraryRoute] = []
     @State private var section = LibrarySection.library
     @State private var columns = NavigationSplitViewVisibility.automatic
@@ -232,11 +233,11 @@ struct LibraryView: View {
         let assets = visible
         let regular = sizeClass == .regular
         return ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: regular ? 170 : 108), spacing: regular ? 12 : 6)],
-                      spacing: regular ? 16 : 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: regular || typeSize.isAccessibilitySize ? 144 : 76), spacing: 3)],
+                      spacing: 8) {
                 ForEach(assets) { tile($0) }
             }
-            .padding(.horizontal, regular ? 16 : 6)
+            .padding(.horizontal, regular ? 12 : 3)
             if !assets.isEmpty {
                 Text(assets.count == 1 ? "1 image" : "\(assets.count) images")
                     .font(.footnote).foregroundStyle(.secondary).padding()
@@ -372,6 +373,7 @@ struct LibraryView: View {
         let mark = culling.mark(for: asset)
         let isChosen = chosen.contains(asset.id)
         let format = URL(fileURLWithPath: asset.sourceName).pathExtension.uppercased()
+        let badges = ThumbnailBadges(asset: asset, editedIDs: model.editedAssetIDs)
         return Button {
             if selecting {
                 if isChosen { chosen.remove(asset.id) } else { chosen.insert(asset.id) }
@@ -382,10 +384,7 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: 4) {
                 AssetThumbnail(asset: asset, root: model.library.root)
                     .aspectRatio(1, contentMode: .fit)
-                    .overlay(alignment: .topTrailing) {
-                        Text(format).font(.caption2.weight(.semibold)).padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(.ultraThinMaterial, in: Capsule()).padding(5)
-                    }
+                    .overlay(alignment: .topLeading) { badges }
                     .overlay(alignment: .bottomLeading) {
                         if mark.flag != .unflagged || mark.stars > 0 {
                             HStack(spacing: 3) {
@@ -425,7 +424,7 @@ struct LibraryView: View {
             .accessibilityIdentifier("library.removeImport")
         }
         .accessibilityLabel(asset.name)
-        .accessibilityValue([format, mark.flag == .unflagged ? nil : mark.flag.title,
+        .accessibilityValue([format, badges.spoken.isEmpty ? nil : badges.spoken, mark.flag == .unflagged ? nil : mark.flag.title,
                              mark.stars > 0 ? "\(mark.stars) stars" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(isChosen ? .isSelected : [])
         .accessibilityIdentifier("library.asset.\(asset.name)")

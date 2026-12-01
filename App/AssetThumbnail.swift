@@ -2,6 +2,40 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The tile announces the words instead of making VoiceOver spell two letters.
+struct ThumbnailBadges: View {
+    let raw: Bool
+    let edited: Bool
+
+    init(raw: Bool, edited: Bool) {
+        self.raw = raw
+        self.edited = edited
+    }
+
+    init(asset: ImportedAsset, editedIDs: Set<UUID>) {
+        self.init(raw: ImageSourceTypes.isRAW(filenameExtension: (asset.sourceName as NSString).pathExtension),
+                  edited: editedIDs.contains(asset.id))
+    }
+
+    var spoken: String {
+        [raw ? "RAW" : nil, edited ? "Edited" : nil].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            if raw { tag("R") }
+            if edited { tag("E") }
+        }
+        .padding(4).allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    private func tag(_ letter: String) -> some View {
+        Text(letter).font(.caption2.weight(.heavy)).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .padding(.horizontal, 3).frame(minWidth: 15, minHeight: 15)
+            .foregroundStyle(.black).background(.white.opacity(0.94), in: .rect(cornerRadius: 3))
+    }
+}
+
 /// A square-agnostic thumbnail that fills the frame its parent gives it.
 /// It reads only embedded previews or bounded photo thumbnails. It never prepares a RAW image.
 struct AssetThumbnail: View {

@@ -1,4 +1,6 @@
 import Foundation
+import UniformTypeIdentifiers
+import X3FuseEngine
 
 // Keep fields without native controls when a recipe is edited and saved.
 enum JSONValue: Codable, Equatable, Sendable {
@@ -76,6 +78,26 @@ struct EditSettings: Codable, Equatable, Sendable {
     }
     var filmStock: Int? { film?["film"]?.number.map(Int.init) }
     var hasWhiteBalanceGains: Bool { fields["whiteBalanceGains"] != nil && fields["whiteBalanceGains"] != .null }
+    // EditRecipe::pixels ignores the hue remembered by the wheel UI. Recanonicalize so an unused wheel disappears.
+    func pixelRecipe(requiringComplete: Bool = true) throws -> EditSettings {
+        let zeroHues = #"{"wheels":{"shadows":{"hue":0},"midtones":{"hue":0},"highlights":{"hue":0}}}"#
+        var output: UnsafeMutablePointer<CChar>?
+        defer { x3f_string_free(output) }
+        let original = fields
+        let status = try json.withCString { recipe in
+            original["wheels"] == nil ? x3f_recipe_normalize(nil, recipe, &output, nil) : x3f_recipe_patch(recipe, zeroHues, &output, nil)
+        }
+        guard status == X3F_OK, let output else {
+            throw EditStorageError("The saved recipe could not be validated.")
+        }
+        let canonical = try EditSettings(canonicalJSON: String(cString: output))
+        // Desktop sidecars may be sparse, but the native editor only writes full engine recipes.
+        guard !requiringComplete || canonical.fields.keys.allSatisfy({ original[$0] != nil }) else {
+            throw EditStorageError("Incomplete native recipe.")
+        }
+        return canonical
+    }
+
     var patchJSON: String { get throws { String(decoding: try JSONEncoder().encode(patch), as: UTF8.self) } }
     var json: String {
         get throws {
@@ -151,6 +173,45 @@ struct NativeEdits: Codable, Equatable, Sendable {
     let renderVersion: Int
     var document: RecipeDocument
     var decoderIdentity: String? = nil
+    // Native envelope only, never a desktop sidecar field. Earlier envelopes lack the source's as-shot crop/profile.
+    var sourceDefaults: EditSettings? = nil
+
+    func differsFromSourceDefaults() throws -> Bool {
+        let recipe = try document.recipe.pixelRecipe()
+        if let sourceDefaults { return recipe.fields != (try sourceDefaults.pixelRecipe()).fields }
+        // Earlier native envelopes lack the as-shot crop/profile. Only count controls known to be neutral on all sources.
+        return recipe.film != nil || recipe.temperature != nil || recipe.hasWhiteBalanceGains ||
+            ["exposure", "tint", "contrast", "highlights", "shadows", "whites", "blacks", "fillLight", "saturation",
+             "vibrance", "texture", "clarity", "rotation", "straighten", "pitch", "yaw"].contains { recipe[$0] != 0 }
+    }
+
+    func validateStoredDocument(for asset: ImportedAsset, requireInstalledDecoder: Bool = false) throws {
+        let hash = document.sourceRevision.utf8
+        guard (1...Int(x3f_render_version())).contains(renderVersion), hash.count == 64,
+              hash.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw EditStorageError("Unrecognized saved recipe.")
+        }
+        if asset.isSigmaRAW { try validateDecoder(nil) }
+        else {
+            let source = URL(fileURLWithPath: asset.sourceName)
+            guard let prefix = ImageSourceTypes.decoderPrefix(for: source),
+                  let identity = decoderIdentity, identity.hasPrefix(prefix + ":") else { throw EditStorageError("Unrecognized decoder.") }
+            if requireInstalledDecoder {
+                let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: " ", with: "_")
+                let type = UTType(filenameExtension: source.pathExtension)
+                let heif: [UTType] = [.heif, .heic]
+                let photoTypes = type.map { heif.contains($0) ? heif : [$0] } ?? []
+                let matches = prefix == "apple-imageio-v1" ? photoTypes.contains { identity == "\(prefix):\($0.identifier)" } :
+                    identity.hasPrefix(asset.isDNG ? "\(prefix):\(os):" : "\(prefix):\(os):\(type?.identifier ?? ""):")
+                guard matches else { throw EditStorageError("The saved decoder does not match this image or OS.") }
+            }
+            try validateDecoder(identity)
+        }
+        // The session-free comparison validates the document and its recipe without opening a source or touching pixels.
+        guard try document.json.withCString({ x3f_document_check_previous($0, $0, nil) == X3F_OK }) else {
+            throw EditStorageError("Invalid saved edit document.")
+        }
+    }
 
     func validateDecoder(_ expected: String?) throws {
         guard decoderIdentity == expected, document.decoderIdentity == expected,

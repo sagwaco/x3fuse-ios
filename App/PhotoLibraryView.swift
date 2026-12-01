@@ -80,11 +80,17 @@ struct PhotoLibraryView: View {
                 if result.count == 0 {
                     ContentUnavailableView("No photos to show", systemImage: "photo", description: Text(library.access == .limited ? "Choose another album, use Manage to share more photos, or import from Files." : "Choose another album, add photos in Photos, or import from Files."))
                 } else {
+                    let copies = savedPhotoCopies(in: model.assets)
                     ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 90, maximum: 144), spacing: 2)], spacing: 2) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 76, maximum: 144), spacing: 2)], spacing: 2) {
                             ForEach(0..<result.count, id: \.self) { index in
                                 let asset = result.object(at: index)
-                                cell(asset, index: index)
+                                let edited = copies[asset.localIdentifier].map { model.editedAssetIDs.contains($0.id) } ?? false
+                                PhotoTile(asset: asset, index: index, locallyEdited: edited,
+                                          selection: library.selection.map { $0.contains(asset.localIdentifier) }) {
+                                    if library.selection != nil { library.toggle(asset.localIdentifier) }
+                                    else { model.importPhotos([asset]) }
+                                }.id(asset.localIdentifier)
                             }
                         }
                     }.disabled(importDisabled || library.resolving != nil)
@@ -105,28 +111,6 @@ struct PhotoLibraryView: View {
                 }.padding(.horizontal).padding(.vertical, 6).background(.bar)
             }
         }
-    }
-
-    private func cell(_ asset: PHAsset, index: Int) -> some View {
-        let selected = library.selection?.contains(asset.localIdentifier) == true
-        return Button {
-            if library.selection != nil { library.toggle(asset.localIdentifier) }
-            else { model.importPhotos([asset]) }
-        } label: {
-            PhotoThumbnail(asset: asset).id(asset.localIdentifier)
-                .overlay(alignment: .bottomTrailing) {
-                    if library.selection != nil {
-                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                            .symbolRenderingMode(.palette).foregroundStyle(.white, Color.accentColor)
-                            .background(.black.opacity(0.45), in: Circle()).padding(5).accessibilityHidden(true)
-                    }
-                }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(asset.creationDate.map { "Photo from \($0.formatted())" } ?? "Photo \(index + 1)")
-        .accessibilityHint(library.selection == nil ? "Imports the original for editing" : "Toggles selection")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("photos.asset.\(index)")
     }
 }
 
@@ -311,8 +295,27 @@ private struct LimitedLibraryButton: UIViewControllerRepresentable {
     }
 }
 
-private struct PhotoThumbnail: View {
+private actor PhotoBadgeReader {
+    static let shared = PhotoBadgeReader()
+
+    func read(_ asset: PHAsset) -> (raw: Bool, adjusted: Bool) {
+        guard !Task.isCancelled else { return (false, false) }
+        // Resource descriptors only. Reading a badge must never download an iCloud original.
+        let raw = PHAssetResource.assetResources(for: asset).contains { PhotoOriginal($0).isRawOriginal }
+        if #available(iOS 18, *) {
+            return (raw, asset.adjustmentsState == .userAdjusted)
+        }
+        return (raw, asset.hasAdjustments)
+    }
+}
+
+private struct PhotoTile: View {
     let asset: PHAsset
+    let index: Int
+    let locallyEdited: Bool
+    let selection: Bool?
+    let activate: () -> Void
+    @State private var metadata = (raw: false, adjusted: false)
     @Environment(\.displayScale) private var scale
     @State private var image: UIImage?
     @State private var inCloud = false
@@ -320,6 +323,31 @@ private struct PhotoThumbnail: View {
     @State private var token: UUID?
 
     var body: some View {
+        Button(action: activate) {
+            thumbnail
+                .overlay(alignment: .topLeading) { ThumbnailBadges(raw: metadata.raw, edited: locallyEdited || metadata.adjusted) }
+                .overlay(alignment: .bottomTrailing) {
+                    if let selection {
+                        Image(systemName: selection ? "checkmark.circle.fill" : "circle")
+                            .symbolRenderingMode(.palette).foregroundStyle(.white, Color.accentColor)
+                            .background(.black.opacity(0.45), in: Circle()).padding(5).accessibilityHidden(true)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(asset.creationDate.map { "Photo from \($0.formatted())" } ?? "Photo \(index + 1)")
+        .accessibilityValue([metadata.raw ? "RAW" : nil, locallyEdited ? "Edited in X3Fuse" : nil,
+                             metadata.adjusted ? "Edited in Photos" : nil].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint(selection == nil ? "Imports the original for editing" : "Toggles selection")
+        .accessibilityAddTraits(selection == true ? .isSelected : [])
+        .accessibilityIdentifier("photos.asset.\(index)")
+        .task(id: asset.modificationDate) {
+            let result = await PhotoBadgeReader.shared.read(asset)
+            if !Task.isCancelled { metadata = result }
+        }
+    }
+
+    private var thumbnail: some View {
         Rectangle().fill(.quaternary).aspectRatio(1, contentMode: .fit)
             .overlay {
                 if let image { Image(uiImage: image).resizable().scaledToFill() }

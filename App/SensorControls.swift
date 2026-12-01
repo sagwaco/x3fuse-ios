@@ -57,94 +57,36 @@ struct RawLayerMix {
     }
 }
 
-struct SensorControls: View {
+/// Full spectrum layer gains and channel mix for a Sigma RAW with a raw layer mix.
+struct FullSpectrumControls: View {
     @ObservedObject var model: AppModel
+    let mix: RawLayerMix
     @State private var row = 0
     @State private var gestureMatrix: [Double]?
-    @State private var picker: NeutralPickSession?
     private let layers = ["Bottom", "Middle", "Top"]
-    private var sigma: Bool { model.selectedAsset?.isSigmaRAW == true }
-    private var monoFilm: Bool { model.imageInfo?.catalog.films.first { $0.index == model.settings.filmStock }?.monochrome == true }
-    private var mix: RawLayerMix? { RawLayerMix(recipe: model.settings) }
     private var asShot: [Double]? { model.imageInfo?.asShotGains }
 
     var body: some View {
-        if sigma {
-            DisclosureGroup("Sigma RAW") {
-                slider("X3 Fill Light", value: model.settings["fillLight"], range: -2...2, step: 0.1, format: "%+.1f") { value in
-                    model.changeSettings { $0["fillLight"] = value }
-                }
-                Button("Pick neutral white balance…", systemImage: "eyedropper") {
-                    if let asset = model.selectedAsset, asset.isSigmaRAW, let snapshot = model.currentEdits {
-                        picker = NeutralPickSession(asset: asset, snapshot: snapshot)
-                    }
-                }.accessibilityIdentifier("editor.neutralPicker")
-                Menu {
-                    Button("False color infrared") { activate(monochrome: false) }
-                    Button("Monochrome infrared") { activate(monochrome: true) }
-                } label: {
-                    LabeledContent("Full spectrum", value: mix.map { $0.monochrome ? "Monochrome infrared" : "False color infrared" } ?? "Off")
-                }.disabled(RawLayerMix.starting(model.settings, asShot: asShot, monochrome: false) == nil)
-                if let mix { rawControls(mix) }
-                else if model.settings.temperature != nil || model.settings.tint != 0, !model.settings.hasWhiteBalanceGains {
-                    Text("Infrared starts with the camera’s as-shot layer gains. Your calibrated white balance is kept for camera matching.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-            }.accessibilityIdentifier("editor.sigmaRaw")
-                .sheet(item: $picker) { WhiteBalancePicker(model: model, session: $0) }
-        }
-        if model.settings.hasMonochromeColorSource || monoFilm {
-            DisclosureGroup("Monochrome controls") {
-                if mix == nil && (sigma || monoFilm) {
-                    Picker("Taking filter", selection: Binding(get: {
-                        if case .string(let filter) = model.settings.fields["monochrome"]?.object?["filter"] { return filter }
-                        return "neutral"
-                    }, set: { filter in model.changeSettings { $0.fields["monochrome"] = .object(["filter": .string(filter)]) } })) {
-                        ForEach(["neutral", "yellow", "orange", "red", "green"] + (monoFilm ? [] : ["blue"]), id: \.self) { Text($0.capitalized).tag($0) }
-                    }
-                }
-                slider("Warmth", value: model.settings["warmth"], range: -100...100, step: 1, format: "%+.0f") { value in
-                    model.changeSettings { $0["warmth"] = value }
-                }
-                DisclosureGroup("Tone mixer") {
-                    ForEach(HSLBand.allCases) { band in
-                        let tones = RawLayerMix.numbers(model.settings.fields["toneMixer"]) ?? Array(repeating: 0, count: 8)
-                        if tones.count == 8 {
-                            slider(band.title, value: tones[band.rawValue], range: -100...100, step: 1, format: "%+.0f") { value in
-                                var next = tones
-                                next[band.rawValue] = value
-                                model.changeSettings { $0.fields["toneMixer"] = .array(next.map(JSONValue.number)) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func rawControls(_ raw: RawLayerMix) -> some View {
-        Text("Full spectrum bypasses calibrated camera color. Tune layer gains and the channel mix for your filter.")
-            .font(.footnote).foregroundStyle(.secondary)
         Picker("Base curve", selection: Binding(get: { model.settings.fields["baseCurve"] == .string("linear") ? "linear" : "sigma" },
                 set: { curve in model.changeSettings { $0.fields["baseCurve"] = .string(curve) } })) {
-            Text("Sigma").tag("sigma"); Text("Linear").tag("linear")
-        }
+            Text("Sigma curve").tag("sigma"); Text("Linear").tag("linear")
+        }.studioSegmented().accessibilityIdentifier("editor.baseCurve")
         DisclosureGroup("Layer gains") {
             ForEach(0..<3, id: \.self) { i in
-                slider("\(layers[i]) gain", value: log2(raw.gains[i]), range: -6...6, step: 0.01, format: "%+.2f EV") { value in
+                StudioSlider(model: model, title: "\(layers[i]) gain", value: log2(mix.gains[i]), range: -6...6, step: 0.01, format: "%+.2f EV") { value in
                     editMix { $0.gains[i] = pow(2, value) }
                 }
             }
-            if let calibrated = RawLayerMix(gains: asShot, matrix: raw.matrix) {
+            if let calibrated = RawLayerMix(gains: asShot, matrix: mix.matrix) {
                 Button("Use as-shot gains") { editMix { $0.gains = calibrated.gains } }
             }
         }
         DisclosureGroup("Channel mix") {
-            if !raw.monochrome {
-                Picker("Output channel", selection: $row) { Text("Red").tag(0); Text("Green").tag(1); Text("Blue").tag(2) }.pickerStyle(.segmented)
+            if !mix.monochrome {
+                Picker("Output channel", selection: $row) { Text("Red").tag(0); Text("Green").tag(1); Text("Blue").tag(2) }.studioSegmented()
             }
             Menu("Mix presets") {
-                if raw.monochrome {
+                if mix.monochrome {
                     Button("Equal layers") { editMix { $0.matrix = RawLayerMix.equal } }
                     ForEach(0..<3, id: \.self) { layer in
                         Button("\(layers[layer]) layer only") { editMix { $0.matrix = (0..<9).map { $0 % 3 == layer ? 1 : 0 } } }
@@ -155,12 +97,12 @@ struct SensorControls: View {
                 }
             }
             ForEach([2, 1, 0], id: \.self) { column in
-                slider("\(layers[column]) contribution", value: raw.matrix[(raw.monochrome ? 0 : row) * 3 + column] * 100,
-                       range: -400...400, step: 1, format: "%+.0f%%", onEditing: { editing in
-                    gestureMatrix = editing ? mix?.matrix : nil
+                StudioSlider(model: model, title: "\(layers[column]) contribution", value: mix.matrix[(mix.monochrome ? 0 : row) * 3 + column] * 100,
+                             range: -400...400, step: 1, format: "%+.0f%%", onEditing: { editing in
+                    gestureMatrix = editing ? RawLayerMix(recipe: model.settings)?.matrix : nil
                 }) { value in editMix { $0.setCoefficient(value / 100, row: row, column: column, gesture: gestureMatrix) } }
             }
-            if !raw.monochrome {
+            if !mix.monochrome {
                 Menu("Swap output channels") {
                     ForEach([("Red / green", 0, 1), ("Red / blue", 0, 2), ("Green / blue", 1, 2)], id: \.0) { title, first, second in
                         Button(title) { editMix { mix in for i in 0..<3 { mix.matrix.swapAt(first * 3 + i, second * 3 + i) } } }
@@ -170,26 +112,65 @@ struct SensorControls: View {
         }
     }
 
-    private func activate(monochrome: Bool) {
-        guard sigma, let next = RawLayerMix.starting(model.settings, asShot: asShot, monochrome: monochrome) else { return }
-        model.changeSettings { next.activate(in: &$0) }
-    }
-
     private func editMix(_ update: (inout RawLayerMix) -> Void) {
-        guard sigma, var mix else { return }
-        update(&mix)
-        model.changeSettings { mix.apply(to: &$0) }
+        // Read the live recipe. A captured mix can be stale after undo or a new selection.
+        guard model.selectedAsset?.isSigmaRAW == true, var current = RawLayerMix(recipe: model.settings) else { return }
+        update(&current)
+        model.changeSettings { current.apply(to: &$0) }
     }
+}
 
-    private func slider(_ title: String, value: Double, range: ClosedRange<Double>, step: Double, format: String,
-                        onEditing: ((Bool) -> Void)? = nil, set: @escaping (Double) -> Void) -> some View {
+/// Taking filter, warmth and tone mixer for a monochrome color source or a black and white film stock.
+struct MonochromeControls: View {
+    @ObservedObject var model: AppModel
+    private var monoFilm: Bool { model.imageInfo?.catalog.films.first { $0.index == model.settings.filmStock }?.monochrome == true }
+
+    var body: some View {
+        if RawLayerMix(recipe: model.settings) == nil && (model.selectedAsset?.isSigmaRAW == true || monoFilm) {
+            Picker("Taking filter", selection: Binding(get: {
+                if case .string(let filter) = model.settings.fields["monochrome"]?.object?["filter"] { return filter }
+                return "neutral"
+            }, set: { filter in model.changeSettings { $0.fields["monochrome"] = .object(["filter": .string(filter)]) } })) {
+                ForEach(["neutral", "yellow", "orange", "red", "green"] + (monoFilm ? [] : ["blue"]), id: \.self) { Text($0.capitalized).tag($0) }
+            }.pickerStyle(.menu).accessibilityIdentifier("editor.takingFilter")
+        }
+        StudioSlider(model: model, title: "Warmth", value: model.settings["warmth"], range: -100...100, step: 1, format: "%+.0f") { value in
+            model.changeSettings { $0["warmth"] = value }
+        }
+        DisclosureGroup("Tone mixer") {
+            ForEach(HSLBand.allCases) { band in
+                let tones = RawLayerMix.numbers(model.settings.fields["toneMixer"]) ?? Array(repeating: 0, count: 8)
+                if tones.count == 8 {
+                    StudioSlider(model: model, title: band.title, value: tones[band.rawValue], range: -100...100, step: 1, format: "%+.0f") { value in
+                        var next = tones
+                        next[band.rawValue] = value
+                        model.changeSettings { $0.fields["toneMixer"] = .array(next.map(JSONValue.number)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct StudioSlider: View {
+    @ObservedObject var model: AppModel
+    let title: String
+    let value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let format: String
+    var id: String? = nil
+    var onEditing: ((Bool) -> Void)? = nil
+    let set: (Double) -> Void
+
+    var body: some View {
         let display = String(format: format, value)
-        return VStack(spacing: 4) {
-            LabeledContent(title, value: display).monospacedDigit()
+        VStack(spacing: 2) {
+            HStack { Text(title); Spacer(); Text(display).font(.footnote.monospacedDigit()).foregroundStyle(.secondary) }
             Slider(value: Binding(get: { value }, set: set), in: range, step: step) { editing in
                 onEditing?(editing)
                 model.groupSliderEdits(editing)
-            }.accessibilityLabel(title).accessibilityValue(display)
+            }.accessibilityLabel(title).accessibilityValue(display).accessibilityIdentifier(id ?? title)
         }
     }
 }

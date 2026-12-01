@@ -1,6 +1,5 @@
 import Darwin
 import SwiftUI
-import X3FuseEngine
 
 private let changedImport = EditStorageError("The imported copy changed or contains unrecognized files. Nothing was removed.")
 
@@ -48,7 +47,7 @@ private extension AssetStore {
                 switch name {
                 case "asset.json": known = ["id", "name", "sourceName", "importedAt", "photoIdentifier"]
                 case "culling.json": known = ["version", "flag", "stars"]
-                default: known = ["version", "assetID", "settings", "renderVersion", "document", "decoderIdentity"]
+                default: known = ["version", "assetID", "settings", "renderVersion", "document", "decoderIdentity", "sourceDefaults"]
                 }
                 guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any], Set(fields.keys).isSubset(of: known) else {
                     throw changedImport
@@ -112,18 +111,9 @@ extension AssetLibrary {
         case .empty: break
         case .legacy: guard asset.isSigmaRAW else { throw changedImport }
         case .current(let saved):
-            let hash = saved.document.sourceRevision.utf8
-            guard (1...Int(x3f_render_version())).contains(saved.renderVersion), hash.count == 64,
-                  hash.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw changedImport }
-            if asset.isSigmaRAW { try saved.validateDecoder(nil) }
-            else {
-                guard let family = ImageSourceTypes.decoderPrefix(for: URL(fileURLWithPath: asset.sourceName)),
-                      let identity = saved.decoderIdentity, identity.hasPrefix(family + ":") else { throw changedImport }
-                try saved.validateDecoder(identity)
-            }
-            // The session-free comparison parses and validates both documents. No RAW decode or current OS identity is needed.
-            let valid = try saved.document.json.withCString { x3f_document_check_previous($0, $0, nil) == X3F_OK }
-            guard valid else { throw changedImport }
+            try saved.validateStoredDocument(for: asset)
+            // Refuse unknown/malformed baseline data, but valid earlier recipes need not have today's canonical fields.
+            _ = try saved.sourceDefaults?.pixelRecipe(requiringComplete: false)
         }
         guard await allowed() else { throw CancellationError() }
         return try store.detach(asset, matching: proof)
@@ -144,6 +134,7 @@ extension AppModel {
                 self.canWorkInForeground && self.selectedID == nil && !self.hasPendingEdits(for: asset.id) && self.assets.contains(asset)
             }
             assets.removeAll { $0 == asset }
+            updateEditedID(asset.id, edited: false)
             status = "Removed the imported copy of \(asset.name)."
             if let warning { message = warning }
         } catch is CancellationError { status = "Removal cancelled." }

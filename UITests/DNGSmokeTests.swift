@@ -19,7 +19,8 @@ final class DNGSmokeTests: XCTestCase {
         reveal(asShot, app)
         XCTAssertTrue(asShot.exists)
         XCTAssertFalse(app.switches["As-shot white balance"].exists)
-        app.selectStudioTool("looks")
+        app.selectStudioTool("film")
+        XCTAssertFalse(app.buttons["editor.tool.raw"].exists)
         XCTAssertFalse(app.buttons["editor.cameraMatching"].exists)
         let film = app.switches["editor.filmEnabled"]
         reveal(film, app)
@@ -47,7 +48,7 @@ final class DNGSmokeTests: XCTestCase {
         reveal(exposure, app)
         waitEnabled(exposure)
         XCTAssertEqual(exposure.value as? String, saved)
-        app.selectStudioTool("looks")
+        app.selectStudioTool("film")
         XCTAssertEqual(app.switches["editor.filmEnabled"].value as? String, "0")
         XCTAssertFalse(app.alerts.firstMatch.exists)
         let attachment = XCTAttachment(screenshot: app.screenshot())

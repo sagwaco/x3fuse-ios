@@ -251,6 +251,41 @@ final class AppTests: XCTestCase {
     }
 
     @MainActor
+    func testUnmountedCropReleasesOwnershipOnMemoryWarningAndSelectionChange() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = ImportedAsset(id: UUID(), name: "photo.x3f", sourceName: "source.x3f", importedAt: Date())
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(asset.id.uuidString), withIntermediateDirectories: true)
+        let engine = HeldEngine()
+        let model = AppModel(library: AssetLibrary(store: AssetStore(root: root)), worker: engine)
+        model.assets = [asset]; model.select(asset.id)
+        try await waitUntil { engine.renderedSettings.count == 1 }
+        engine.completeRender()
+        try await waitUntil { model.frame != nil && !model.isRendering }
+
+        model.beginCrop()
+        let first = try XCTUnwrap(model.cropSession)
+        model.memoryWarning()
+        XCTAssertFalse(model.isCropping)
+        XCTAssertNil(model.cropSession)
+        XCTAssertNil(model.frame)
+        let cancellations = engine.cancelCount
+        model.endCrop(first)
+        XCTAssertEqual(engine.cancelCount, cancellations, "A late disappearance must not cancel or restart preview work.")
+
+        model.beginCrop()
+        let second = try XCTUnwrap(model.cropSession)
+        model.endCrop(first)
+        XCTAssertEqual(model.cropSession?.id, second.id)
+        model.select(nil)
+        XCTAssertNil(model.cropSession)
+        XCTAssertFalse(model.isCropping)
+        model.endCrop(second)
+        XCTAssertNil(model.selectedID)
+        XCTAssertEqual(engine.renderedSettings.count, 1)
+    }
+
+    @MainActor
     func testEditsDuringOpenCoalesceWithoutCancellingPreparation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let asset = ImportedAsset(id: UUID(), name: "photo.x3f", sourceName: "source.x3f", importedAt: Date())

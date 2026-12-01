@@ -24,13 +24,12 @@ struct PhotoOriginal {
     let filename: String
     let typeIdentifier: String
 
-    private static func rawExtension(_ ext: String) -> Bool {
-        ["dng", "x3f", "x3i"].contains(ext.lowercased()) || UTType(filenameExtension: ext.lowercased())?.conforms(to: .rawImage) == true
+    private var isRAW: Bool {
+        UTType(typeIdentifier)?.conforms(to: .rawImage) == true || ImageSourceTypes.isRAW(filenameExtension: (filename as NSString).pathExtension)
     }
 
-    private var isRAW: Bool {
-        UTType(typeIdentifier)?.conforms(to: .rawImage) == true || Self.rawExtension((filename as NSString).pathExtension)
-    }
+    private var isRenderedType: Bool { UTType(typeIdentifier).map(ImageSourceTypes.photos.contains) ?? false }
+    var isRawOriginal: Bool { [.photo, .alternatePhoto].contains(kind) && isRAW && !isRenderedType }
 
     static func select(from resources: [PhotoOriginal], stagingIn directory: URL) throws -> (index: Int, url: URL) {
         let originals = resources.indices.filter { [.photo, .alternatePhoto].contains(resources[$0].kind) }
@@ -41,8 +40,7 @@ struct PhotoOriginal {
         }
         let file = resources[choice]
         let url = try file.stagedURL(in: directory)
-        let renderedType = UTType(file.typeIdentifier).map(ImageSourceTypes.photos.contains) ?? false
-        guard ImageSourceTypes.supports(url), !file.isRAW || (Self.rawExtension(url.pathExtension) && !renderedType) else {
+        guard ImageSourceTypes.supports(url), !file.isRAW || (ImageSourceTypes.isRAW(filenameExtension: url.pathExtension) && !file.isRenderedType) else {
             throw CocoaError(.fileReadUnsupportedScheme, userInfo: [NSLocalizedDescriptionKey: "The original \(file.filename) is not a supported image. No preview was substituted."])
         }
         return (choice, url)
@@ -57,12 +55,18 @@ struct PhotoOriginal {
     }
 }
 
-func savedPhotoCopies(for identifiers: Set<String>, in assets: [ImportedAsset]) -> [String: ImportedAsset] {
+extension PhotoOriginal {
+    init(_ resource: PHAssetResource) {
+        self.init(kind: resource.type, filename: resource.originalFilename, typeIdentifier: resource.uniformTypeIdentifier)
+    }
+}
+
+func savedPhotoCopies(for identifiers: Set<String>? = nil, in assets: [ImportedAsset]) -> [String: ImportedAsset] {
     var matches = [String: ImportedAsset]()
     for asset in assets {
-        guard let id = asset.photoIdentifier, identifiers.contains(id), matches[id] == nil else { continue }
+        guard let id = asset.photoIdentifier, identifiers?.contains(id) != false, matches[id] == nil else { continue }
         matches[id] = asset
-        if matches.count == identifiers.count { break }
+        if let identifiers, matches.count == identifiers.count { break }
     }
     return matches
 }
@@ -88,9 +92,7 @@ private extension AssetLibrary {
             return existing
         }
         let resources = PHAssetResource.assetResources(for: asset)
-        let originals = resources.map { resource in
-            PhotoOriginal(kind: resource.type, filename: resource.originalFilename, typeIdentifier: resource.uniformTypeIdentifier)
-        }
+        let originals = resources.map(PhotoOriginal.init)
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let (index, url) = try PhotoOriginal.select(from: originals, stagingIn: directory)

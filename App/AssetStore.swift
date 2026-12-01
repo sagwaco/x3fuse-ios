@@ -96,6 +96,10 @@ struct AssetStore {
         switch header.version {
         case 1:
             struct Legacy: Decodable { let settings: LegacyEditSettings }
+            // The optional source-default metadata belongs only to v2; never migrate or delete a v1 document carrying it.
+            guard (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["sourceDefaults"] == nil else {
+                throw EditStorageError("Unrecognized legacy recipe metadata.")
+            }
             let settings = try JSONDecoder().decode(Legacy.self, from: data).settings
             guard settings.isValid else { throw EditStorageError("Saved legacy edits are invalid. The file was kept unchanged.") }
             return LoadedEdits(data: data, content: .legacy(settings))
@@ -123,7 +127,13 @@ struct AssetStore {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(edits)
+        var persisted = edits
+        if persisted.sourceDefaults?.patch.isEmpty == false { persisted.sourceDefaults = nil }
+        var data = try encoder.encode(persisted)
+        if data.count > 1_048_576, persisted.sourceDefaults != nil {
+            persisted.sourceDefaults = nil // Optional badge metadata must not make an otherwise valid save too large.
+            data = try encoder.encode(persisted)
+        }
         guard data.count <= 1_048_576 else { throw EditStorageError("The recipe is larger than 1 MiB.") }
         try data.write(to: editsURL(for: asset), options: .atomic)
         return data
@@ -206,13 +216,32 @@ actor AssetLibrary {
     private var savedData: [UUID: WriteToken] = [:]
     init(store: AssetStore = .application) { self.store = store; root = store.root }
     func list() throws -> [ImportedAsset] { try store.list() }
+
+    func editedIDs(in assets: ArraySlice<ImportedAsset>) -> Set<UUID> {
+        Set(assets.compactMap { asset -> UUID? in
+            var node = stat()
+            guard lstat(root.appendingPathComponent(asset.id.uuidString).path, &node) == 0, node.st_mode & S_IFMT == S_IFDIR,
+                  let loaded = try? store.loadEdits(for: asset) else { return nil }
+            switch loaded.content {
+            case .empty: return nil
+            case .legacy(let legacy):
+                return asset.isSigmaRAW && (legacy.exposure != 0 || legacy.temperature != nil || legacy.tint != 0) ? asset.id : nil
+            case .current(let saved):
+                guard (try? saved.validateStoredDocument(for: asset, requireInstalledDecoder: true)) != nil,
+                      (try? saved.differsFromSourceDefaults()) == true else { return nil }
+                return asset.id
+            }
+        })
+    }
+
     func importFile(_ url: URL, displayName: String? = nil, photoIdentifier: String? = nil) throws -> ImportedAsset {
         try store.importFile(url, displayName: displayName, photoIdentifier: photoIdentifier)
     }
     func duplicateOriginal(_ asset: ImportedAsset) throws -> ImportedAsset { try store.duplicateOriginal(asset) }
     func loadEdits(_ asset: ImportedAsset) throws -> LoadedEdits { try store.loadEdits(for: asset) }
 
-    func acceptEdits(_ edits: NativeEdits, asset: ImportedAsset, replacing original: Data?, persist: Bool = true) throws {
+    @discardableResult
+    func acceptEdits(_ edits: NativeEdits, asset: ImportedAsset, replacing original: Data?, persist: Bool = true) throws -> Bool {
         if persist {
             savedData[asset.id] = WriteToken(data: try store.saveEdits(edits, for: asset, replacing: original))
         } else {
@@ -221,11 +250,14 @@ actor AssetLibrary {
             }
             savedData[asset.id] = WriteToken(data: original)
         }
+        return (persist || original != nil) && (try? edits.differsFromSourceDefaults()) == true
     }
 
-    func saveEdits(_ edits: NativeEdits, asset: ImportedAsset) throws {
+    @discardableResult
+    func saveEdits(_ edits: NativeEdits, asset: ImportedAsset) throws -> Bool {
         guard let expected = savedData[asset.id] else { throw EditStorageError("Open and validate the saved recipe before editing.") }
         savedData[asset.id] = WriteToken(data: try store.saveEdits(edits, for: asset, replacing: expected.data))
+        return (try? edits.differsFromSourceDefaults()) == true
     }
 
     func readSidecar(_ url: URL) throws -> String {

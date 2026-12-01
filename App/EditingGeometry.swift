@@ -24,6 +24,12 @@ struct CropRect: Equatable {
         return .object(["x": .number(crop.x), "y": .number(crop.y), "width": .number(crop.width), "height": .number(crop.height)])
     }
 
+    // Match the renderer's f32 edge tolerance for imported crops.
+    var isValid: Bool {
+        [x, y, width, height].allSatisfy { (0...1).contains($0) } && width > 0 && height > 0
+            && x + width <= 1.000001 && y + height <= 1.000001
+    }
+
     var normalized: CropRect {
         let x = min(max(x, 0), 1 - Self.minimum), y = min(max(y, 0), 1 - Self.minimum)
         return CropRect(x: x, y: y, width: min(max(width, Self.minimum), 1 - x), height: min(max(height, Self.minimum), 1 - y))
@@ -120,18 +126,59 @@ struct CropRect: Equatable {
     }
 }
 
-struct CropSession: Identifiable {
+@MainActor final class CropSession: Identifiable {
     let id = UUID()
     let asset: ImportedAsset
     let recipe: EditSettings
     let cameraCrop: CropRect
     let imageSize: CGSize
-    var rotation: Int { Int(recipe["rotation"]) }
-    var previewRecipe: EditSettings {
-        var preview = recipe
-        preview.fields["crop"] = .null
-        preview["straighten"] = 0
-        return preview
+    let selection: UInt64
+    let revision: UInt64
+
+    var rendering: UUID?
+
+    init(asset: ImportedAsset, recipe: EditSettings, cameraCrop: CropRect, imageSize: CGSize, selection: UInt64, revision: UInt64) {
+        self.asset = asset; self.recipe = recipe; self.cameraCrop = cameraCrop; self.imageSize = imageSize
+        self.selection = selection; self.revision = revision
+    }
+
+    func isCurrent(in model: AppModel) -> Bool {
+        model.isCropping && model.cropSession?.id == id && model.selectedID == asset.id
+            && model.currentEdits?.document.revision == revision
+    }
+}
+
+struct CropDraft: Equatable {
+    var crop: CropRect
+    var rotation: Int
+    var straighten: Double
+    var pitch: Double
+    var yaw: Double
+
+    init(recipe: EditSettings) {
+        crop = CropRect(recipe: recipe)
+        rotation = Int(exactly: recipe["rotation"]) ?? -1
+        straighten = recipe["straighten"]; pitch = recipe["pitch"]; yaw = recipe["yaw"]
+    }
+
+    var isValid: Bool {
+        crop.isValid && (0...3).contains(rotation) && (-45...45).contains(straighten)
+            && (-40...40).contains(pitch) && (-40...40).contains(yaw)
+    }
+
+    // Handles live in the corrected image before the renderer's crop-specific straightening zoom.
+    var uncropped: CropDraft {
+        var context = self
+        context.crop = .full; context.straighten = 0
+        return context
+    }
+
+    func apply(to recipe: inout EditSettings) {
+        if CropRect(recipe: recipe) != crop { recipe.fields["crop"] = crop.json }
+        if recipe["rotation"] != Double(rotation) { recipe.fields["rotation"] = .integer(Int64(rotation)) }
+        if recipe["straighten"] != straighten { recipe["straighten"] = straighten }
+        if recipe["pitch"] != pitch { recipe["pitch"] = pitch }
+        if recipe["yaw"] != yaw { recipe["yaw"] = yaw }
     }
 }
 

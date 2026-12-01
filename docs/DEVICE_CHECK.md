@@ -40,8 +40,10 @@ reset privacy permissions, or format a card for this check.
    open the Photos tab later to request access explicitly.
 2. From Photos, edit an ordinary JPEG/HEIC and, if available, an iCloud-only RAW.
    Check the imported filename/type. Reopen after relaunch and confirm exposure,
-   crop and color edits survived. Save a rendered JPEG to Photos; it should add a
-   new item, not replace the capture.
+   crop and color edits survived. Check the library badges: an untouched RAW
+   shows R, an edited JPEG shows E, and an edited RAW shows both. Reset to the
+   original settings and confirm E clears. Save a rendered JPEG to Photos; it
+   should add a new item, not replace the capture.
 3. Connect a readable SD card or drive supported by the system Files app. Use
    **Import from Files** and **Import Folder**; select a RAW and a small DCIM
    folder. Eject **after import completes** and verify the local copies still open.
@@ -51,9 +53,11 @@ reset privacy permissions, or format a card for this check.
    cards remain separate assets. On iPad, also try dragging a file from Files.
    If the provider only supplies a rendition, use the picker for the original.
 4. Rotate the device and, on iPad, resize the window. Check the canvas, tool
-   categories, capture details, scopes, curve/crop sheets, compare divider and
-   export actions remain reachable. Try a long slider drag followed by Undo and
-   Redo. Preview a draft film or color change, then cancel it and reopen the image.
+   categories, capture details, scopes, compare divider and export actions remain
+   reachable. In Crop, combine a corner drag with rotation and perspective. Try
+   Cancel, then repeat with Done and undo the composition in one step. In Film,
+   swipe to a different stock and compare the rendered result. On a Sigma RAW,
+   switch back to an X3F/X3I camera color mode and confirm film turns off.
 5. Pick/rate two files and filter the library. Export selected images. Inspect
    dimensions, orientation, color profile, and (for TIFF) bit depth. Original
    conversions of Sigma captures are not the same as rendered edits. Files
