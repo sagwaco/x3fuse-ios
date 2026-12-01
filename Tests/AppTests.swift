@@ -1,4 +1,6 @@
 import XCTest
+import Metal
+import UIKit
 @testable import X3FuseNative
 
 final class AppTests: XCTestCase {
@@ -232,6 +234,130 @@ final class AppTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(30))
     }
 
+    func testVisibleRegionUsesDrawablePixelsNotPointsOrFullImagePixels() {
+        var viewport = ViewportTransform()
+        viewport.zoom = 2
+        viewport.offset = CGPoint(x: 30, y: 0)
+        let image = CGSize(width: 900, height: 300), view = CGSize(width: 300, height: 240)
+        let retina = PixelLayout(viewport: viewport, imageSize: image, viewSize: view, drawableSize: CGSize(width: 900, height: 720))
+        let regular = PixelLayout(viewport: viewport, imageSize: image, viewSize: view, drawableSize: view)
+        let request = retina.detailRequest
+        XCTAssertEqual(request.region.minX, 0.2, accuracy: 1e-9)
+        XCTAssertEqual(request.region.minY, 0)
+        XCTAssertEqual(request.region.width, 0.5)
+        XCTAssertEqual(request.region.height, 1, "Letterboxing is not part of the request")
+        XCTAssertEqual(request.maxEdge, 900)
+        XCTAssertEqual(regular.detailRequest.region, request.region)
+        XCTAssertEqual(regular.detailRequest.maxEdge, 300)
+        XCTAssertTrue(retina.needsMorePixels)
+        XCTAssertFalse(regular.needsMorePixels)
+        let external = PixelLayout(viewport: viewport, imageSize: image, viewSize: view, drawableSize: CGSize(width: 6000, height: 4800))
+        XCTAssertEqual(external.detailRequest.maxEdge, 4096)
+        XCTAssertEqual(external.detailRequest.region, request.region, "The display cap must not shrink the visible region")
+        XCTAssertTrue(retina.isCovered(by: request.region, sampledWidth: request.sampleWidth))
+        XCTAssertFalse(retina.isCovered(by: request.region, sampledWidth: regular.detailRequest.sampleWidth))
+        viewport.offset.x += 1
+        let panned = PixelLayout(viewport: viewport, imageSize: image, viewSize: view, drawableSize: retina.drawableSize)
+        XCTAssertFalse(panned.isCovered(by: request.region, sampledWidth: request.sampleWidth), "A partially visible old tile is not a sharp viewport")
+    }
+
+    func testRotatedFrameClampsToTopRightAndPlacesSnappedTileInMetalCoordinates() {
+        var viewport = ViewportTransform()
+        viewport.zoom = 3
+        viewport.offset = CGPoint(x: -999, y: 999)
+        let portrait = CGSize(width: 300, height: 600), view = CGSize(width: 240, height: 180)
+        viewport.clamp(imageSize: portrait, viewSize: view)
+        XCTAssertEqual(viewport.zoom, 3)
+        let layout = PixelLayout(viewport: viewport, imageSize: portrait, viewSize: view, drawableSize: CGSize(width: 480, height: 360))
+        let request = layout.detailRequest
+        XCTAssertEqual(request.region.minX, 1.0 / 9, accuracy: 1e-9)
+        XCTAssertEqual(request.region.maxX, 1, accuracy: 1e-9)
+        XCTAssertEqual(request.region.minY, 0)
+        XCTAssertEqual(request.region.maxY, 1.0 / 3, accuracy: 1e-9)
+        XCTAssertEqual(request.maxEdge, 480)
+        let tile = layout.destination(for: CGRect(x: 0.10, y: 0, width: 0.90, height: 0.35))
+        XCTAssertEqual(tile.minX, -6, accuracy: 1e-9)
+        XCTAssertEqual(tile.minY, -18, accuracy: 1e-9)
+        XCTAssertEqual(tile.maxX, 480, accuracy: 1e-9)
+        XCTAssertEqual(tile.maxY, 360, accuracy: 1e-9)
+    }
+
+    func testMetalViewportDrawsAsymmetricDetailAtItsTopLeftOutputRegion() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal is unavailable") }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 8, height: 8, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = [.renderTarget, .shaderRead, .shaderWrite]
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let green: [UInt8] = [0, 255, 0, 255], yellow: [UInt8] = [255, 255, 0, 255]
+        let red: [UInt8] = [255, 0, 0, 255], blue: [UInt8] = [0, 0, 255, 255]
+        func rgbaRow(_ left: [UInt8], _ right: [UInt8]) -> [UInt8] { left + right + left + right }
+        let base = PixelFrame(width: 8, height: 8, bytesPerRow: 32,
+                              pixels: Data((0..<64).flatMap { $0 < 32 ? green : yellow }))
+        let tile = PixelFrame(width: 4, height: 2, bytesPerRow: 16,
+                              pixels: Data(rgbaRow(red, blue) + rgbaRow(blue, red)))
+        let size = CGSize(width: 8, height: 8)
+        let layout = PixelLayout(viewport: ViewportTransform(), imageSize: size, viewSize: size, drawableSize: size)
+        let painter = PixelPainter()
+        let drawn = await painter.render(base: base, detail: (tile, CGRect(x: 0.25, y: 0.125, width: 0.5, height: 0.25)),
+                                         layout: layout, to: texture)
+        XCTAssertTrue(drawn)
+        func rgba(_ x: Int, _ y: Int) -> [UInt8] {
+            var bgra = [UInt8](repeating: 0, count: 4)
+            texture.getBytes(&bgra, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+            return [bgra[2], bgra[1], bgra[0], bgra[3]]
+        }
+        XCTAssertEqual(rgba(1, 1), green)
+        XCTAssertEqual(rgba(2, 1), red)
+        XCTAssertEqual(rgba(3, 1), blue)
+        XCTAssertEqual(rgba(2, 2), blue)
+        XCTAssertEqual(rgba(5, 2), red)
+        XCTAssertEqual(rgba(2, 3), green)
+        XCTAssertEqual(rgba(2, 6), yellow)
+        let reset = await painter.render(base: base, detail: nil, layout: layout, to: texture)
+        XCTAssertTrue(reset)
+        XCTAssertEqual(rgba(2, 1), green, "A base-only redraw must remove the tile")
+    }
+
+    @MainActor
+    func testZoomCoalescesDetailWhilePreviousNativeRequestFinishes() async throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let canvas = PixelView.Canvas(frame: window.bounds)
+        canvas.traitOverrides.displayScale = 2
+        let renderer = PixelView.Renderer()
+        renderer.view = canvas
+        window.addSubview(canvas)
+        var requests: [CGRect] = [], cancellations: [Bool] = [], ended = 0
+        var finish: CheckedContinuation<Void, Never>?
+        defer { finish?.resume(); canvas.removeFromSuperview() }
+        let base = PixelFrame(width: 1, height: 1, bytesPerRow: 4, pixels: Data([0, 0, 0, 255]))
+        let source = UUID()
+        renderer.update(frame: base, sourceID: source, provider: { region, _ in
+            requests.append(region)
+            await withCheckedContinuation { finish = $0 }
+            cancellations.append(Task.isCancelled)
+            return nil
+        }, ended: { ended += 1 })
+        _ = renderer.zoomIn()
+        try await waitUntil { requests.count == 1 }
+        _ = renderer.zoomIn()
+        _ = renderer.zoomIn()
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(requests.count, 1, "Do not enqueue more native work behind the cancelled request")
+        finish?.resume(); finish = nil
+        try await waitUntil { requests.count == 2 }
+        XCTAssertEqual(requests.map(\.width), [0.5, 0.125])
+        XCTAssertEqual(cancellations, [true])
+        renderer.update(frame: base, sourceID: source, provider: nil, ended: { XCTFail("A pending edit does not own the RAW detail session") })
+        XCTAssertEqual(canvas.accessibilityValue, "800% of fit, base preview")
+        XCTAssertEqual(ended, 0, "Pending edits invalidate the tile but retain the prepared scene")
+        _ = renderer.resetZoom()
+        XCTAssertEqual(canvas.accessibilityValue, "Fit, base preview")
+        XCTAssertEqual(ended, 1)
+        finish?.resume(); finish = nil
+        try await waitUntil { cancellations.count == 2 }
+        XCTAssertEqual(cancellations, [true, true])
+    }
+
     func testViewportPreservesEditsAndResetsWhenSourceChanges() {
         var viewport = ViewportTransform()
         let source = UUID()
@@ -248,6 +374,46 @@ final class AppTests: XCTestCase {
         viewport.select(UUID())
         XCTAssertEqual(viewport.zoom, 1)
         XCTAssertEqual(viewport.offset, .zero)
+    }
+
+    @MainActor
+    func testDetailUsesDisplayedDraftAndNeverCommitsOrReturnsAnExpiredFrame() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = ImportedAsset(id: UUID(), name: "zoom.x3f", sourceName: "source.x3f", importedAt: Date())
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(asset.id.uuidString), withIntermediateDirectories: true)
+        let store = AssetStore(root: root), engine = HeldEngine()
+        let model = AppModel(library: AssetLibrary(store: store), worker: engine)
+        model.assets = [asset]; model.select(asset.id)
+        try await waitUntil { engine.renderedSettings.count == 1 }
+        engine.completeRender()
+        try await waitUntil { model.frame != nil && !model.isRendering }
+        let base = try XCTUnwrap(model.frame).id, snapshot = try XCTUnwrap(model.currentEdits)
+        let region = CGRect(x: 0.3, y: 0.2, width: 0.25, height: 0.25)
+        model.beginAdjustment(.curves)
+        let session = try XCTUnwrap(model.adjustment)
+        model.previewAdjustment(session) { $0.exposure = 2 }
+        XCTAssertNil(model.detailProvider(for: base))
+        try await waitUntil { engine.renderedSettings.count == 2 }
+        engine.completeRender()
+        try await waitUntil { model.adjustmentPreview != nil }
+        let render = try XCTUnwrap(model.detailProvider(for: XCTUnwrap(model.adjustmentPreview).frame.id))
+        let tile = Task { await render(region, 800) }
+        try await waitUntil { engine.renderedSettings.count == 3 }
+        XCTAssertEqual(engine.renderedSettings.last?.exposure, 2)
+        engine.completeRender()
+        let accepted = await tile.value
+        XCTAssertEqual(accepted?.region, region)
+        let expired = Task { await render(region, 800) }
+        try await waitUntil { engine.renderedSettings.count == 4 }
+        model.endAdjustment(session)
+        engine.completeRender()
+        let lateTile = await expired.value
+        XCTAssertNil(lateTile)
+        XCTAssertEqual(model.frame?.id, base)
+        XCTAssertEqual(model.currentEdits, snapshot)
+        XCTAssertFalse(model.canUndo)
+        XCTAssertNil(try store.loadEdits(for: asset).data)
     }
 
     @MainActor
@@ -728,6 +894,11 @@ private final class HeldEngine: ImageEngine, @unchecked Sendable {
                 completion = continuation
             }
         }
+    }
+
+    func renderDetail(asset: ImportedAsset, settings: EditSettings, source: ImageInfo, region: CGRect, maxEdge: Int) async throws -> PixelDetail {
+        let result = try await render(asset: asset, settings: settings)
+        return (result.frame, region)
     }
 
     func completeRender() {

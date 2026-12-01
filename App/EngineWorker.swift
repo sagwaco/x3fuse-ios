@@ -19,6 +19,16 @@ struct ExportResult {
     var warnings: [String] = []
 }
 
+private final class EngineJob: @unchecked Sendable {
+    let token: OpaquePointer
+    init() throws {
+        guard let token = x3f_cancel_new() else { throw EngineFailure(message: "Could not allocate a cancellation token.") }
+        self.token = token
+    }
+    func cancel() { x3f_cancel_set(token) }
+    deinit { x3f_cancel_free(token) }
+}
+
 private struct EngineFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -76,6 +86,8 @@ protocol ImageEngine: Sendable {
     func validateDocument(asset: ImportedAsset, json: String, previous: RecipeDocument?) async throws -> RecipeDocument
     func exportSidecar(asset: ImportedAsset, document: RecipeDocument) async throws -> URL
     func render(asset: ImportedAsset, settings: EditSettings) async throws -> PreviewResult
+    func renderDetail(asset: ImportedAsset, settings: EditSettings, source: ImageInfo, region: CGRect, maxEdge: Int) async throws -> PixelDetail
+    func releaseDetail(for assetID: UUID)
     func exportPreview(asset: ImportedAsset, settings: EditSettings, source: ImageInfo) async throws -> ExportResult
     func export(asset: ImportedAsset, settings: EditSettings, format: ExportFormat) async throws -> ExportResult
     func export(asset: ImportedAsset, settings: EditSettings, format: ExportFormat, options: RenderExportOptions) async throws -> ExportResult
@@ -86,6 +98,11 @@ protocol ImageEngine: Sendable {
 }
 
 extension ImageEngine {
+    func renderDetail(asset: ImportedAsset, settings: EditSettings, source: ImageInfo, region: CGRect, maxEdge: Int) async throws -> PixelDetail {
+        throw EngineFailure(message: "Detail preview is unavailable for this engine.")
+    }
+    func releaseDetail(for assetID: UUID) {}
+
     func pickWhiteBalance(asset: ImportedAsset, settings: EditSettings, sourceRevision: String, x: Float, y: Float) async throws -> EditSettings {
         throw EngineFailure(message: "White balance sampling is unavailable for this engine.")
     }
@@ -115,7 +132,7 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.sagwa.X3Fuse.native.engine", qos: .userInitiated)
     private let lock = NSLock()
-    private var activeToken: OpaquePointer?
+    private var activeJob: EngineJob?
     private var epoch: UInt64 = 0
     private var enabled = true
     private var session: OpaquePointer?
@@ -127,7 +144,7 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
     func cancel() {
         lock.lock()
         epoch &+= 1
-        if let activeToken { x3f_cancel_set(activeToken) }
+        activeJob?.cancel()
         lock.unlock()
     }
 
@@ -136,8 +153,9 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
         guard enabled != active else { lock.unlock(); return }
         enabled = active
         epoch &+= 1
-        if !active, let activeToken { x3f_cancel_set(activeToken) }
+        if !active { activeJob?.cancel() }
         lock.unlock()
+        if !active { queue.async { if case .detail = self.sessionMode { self.dropPixels() } } }
     }
 
     func releaseSession() {
@@ -278,7 +296,7 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
     private func renderNow(asset: ImportedAsset, settings: EditSettings, token: OpaquePointer) throws -> PreviewResult {
         let prepareStart = ContinuousClock.now
         let normalized = try self.normalizeNow(settings)
-        try self.open(asset, token: token, settings: normalized)
+        try self.open(asset, token: token, reuseAnyMode: true, settings: normalized)
         let prepareMS = prepareStart.millisecondsToNow
         guard let session = self.session else { throw EngineFailure(message: "The image session is unavailable.") }
         let recipe = try normalized.json
@@ -291,30 +309,98 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
             recipe.withCString { x3f_session_render(session, $0, 1536, token, &frame, error) }
         }
         let renderMS = start.millisecondsToNow
-        let width = Int(frame.width), height = Int(frame.height), stride = Int(frame.stride)
-        guard width > 0, height > 0, width <= 1536, height <= 1536,
-              stride == width * 4, frame.len == stride * height, let pixels = frame.bytes else {
-            throw EngineFailure(message: "The engine returned an invalid image buffer.")
-        }
-        let copied = PixelFrame(width: width, height: height, bytesPerRow: stride,
-                                pixels: Data(bytes: pixels, count: frame.len))
+        let copied = try Self.copyFrame(frame, maxEdge: 1536)
         return PreviewResult(frame: copied, prepareMilliseconds: prepareMS, renderMilliseconds: renderMS,
                              asShotTemperature: self.info["asShotTemperature"] as? Double ?? 6500,
                              sourceRevision: self.info["sourceRevision"] as? String ?? "",
                              renderVersion: self.info["renderVersion"] as? Int ?? 0, recipe: normalized)
     }
 
+    private static func copyFrame(_ frame: X3fFrame, maxEdge: Int) throws -> PixelFrame {
+        let width = Int(frame.width), height = Int(frame.height), stride = Int(frame.stride)
+        guard (1...maxEdge).contains(width), (1...maxEdge).contains(height), stride == width * 4,
+              frame.len == stride * height, let bytes = frame.bytes else {
+            throw EngineFailure(message: "The engine returned an invalid image buffer.")
+        }
+        return PixelFrame(width: width, height: height, bytesPerRow: stride, pixels: Data(bytes: bytes, count: frame.len))
+    }
+
+    private func validateGPUSize(width: Int, height: Int) throws {
+        guard let w = UInt32(exactly: width), let h = UInt32(exactly: height) else {
+            throw EngineFailure(message: "Invalid source dimensions.")
+        }
+        try checked { x3f_renderer_validate_source_size(w, h, $0) }
+    }
+
+    func renderDetail(asset: ImportedAsset, settings: EditSettings, source: ImageInfo, region: CGRect, maxEdge: Int) async throws -> PixelDetail {
+        let job = try EngineJob()
+        return try await withTaskCancellationHandler {
+            try await perform(job: job) { token in
+                guard (1...4096).contains(maxEdge), region.origin.x >= 0, region.origin.y >= 0,
+                      region.size.width > 0, region.size.height > 0, region.maxX <= 1.000001, region.maxY <= 1.000001,
+                      self.sourceID == asset.id, self.info["sourceRevision"] as? String == source.sourceRevision,
+                      self.info["decoderIdentity"] as? String == source.decoderIdentity,
+                      self.info["renderVersion"] as? Int == source.renderVersion,
+                      self.info["width"] as? Int == source.width, self.info["height"] as? Int == source.height else {
+                    throw EngineFailure(message: "Invalid or stale detail preview request.")
+                }
+                let normalized = try self.normalizeNow(settings)
+                var mode = AppleRAW.DecodeMode.preview
+                if !asset.isSigmaRAW {
+                    // Size the source for the edited viewport, not an entire native-size output bitmap.
+                    let crop = CropRect(recipe: normalized)
+                    var width = max(1, (Double(source.width) * crop.width).rounded())
+                    var height = max(1, (Double(source.height) * crop.height).rounded())
+                    if Int(normalized["rotation"]) % 2 != 0 { swap(&width, &height) }
+                    let scale = min(1, Double(maxEdge) / max(region.width * width, region.height * height))
+                    let native = max(source.width, source.height)
+                    let wanted = Int(ceil(Double(native) * scale))
+                    // Pan at the same sampling density without decoding again for small rounding changes.
+                    let edge = min(native, max(AppleRAW.previewMaximumEdge, ((wanted + 1023) / 1024) * 1024))
+                    let fraction = Double(edge) / Double(native)
+                    if (try? self.validateGPUSize(width: Int(ceil(Double(source.width) * fraction)),
+                                                  height: Int(ceil(Double(source.height) * fraction)))) != nil {
+                        mode = .detail(maximumEdge: edge)
+                    }
+                }
+                try self.open(asset, token: token, mode: mode, settings: normalized)
+                guard let session = self.session else { throw CancellationError() }
+                let json = try normalized.json
+                // Round to the ABI's Float coordinates without sending a far edge beyond the image.
+                let x = Float(region.minX), y = Float(region.minY)
+                let area = X3fRegion(x: x, y: y, width: min(Float(region.width), 1 - x), height: min(Float(region.height), 1 - y))
+                var frame = X3fFrame(), placement = X3fRegion()
+                defer { x3f_frame_free(&frame) }
+                try self.checked { error in
+                    json.withCString { x3f_session_render_region(session, $0, area, UInt32(maxEdge), token, &frame, &placement, error) }
+                }
+                let rect = CGRect(x: CGFloat(placement.x), y: CGFloat(placement.y), width: CGFloat(placement.width), height: CGFloat(placement.height))
+                guard rect.origin.x >= 0, rect.origin.y >= 0, rect.size.width > 0, rect.size.height > 0,
+                      rect.maxX <= 1.000001, rect.maxY <= 1.000001 else {
+                    throw EngineFailure(message: "The engine returned an invalid preview region.")
+                }
+                if x3f_cancel_is_set(token) { throw CancellationError() }
+                return (try Self.copyFrame(frame, maxEdge: maxEdge + 2), rect)
+            }
+        } onCancel: { job.cancel() }
+    }
+
+    func releaseDetail(for assetID: UUID) {
+        queue.async {
+            if self.sourceID == assetID, case .detail = self.sessionMode { self.dropPixels() }
+        }
+    }
+
     func exportPreview(asset: ImportedAsset, settings: EditSettings, source: ImageInfo) async throws -> ExportResult {
         try await perform { token in
             let start = ContinuousClock.now
-            guard !asset.isSigmaRAW, source.isProxy, !source.canExportFullResolution, let identity = source.decoderIdentity else {
+            guard !asset.isSigmaRAW, source.isProxy, let identity = source.decoderIdentity else {
                 throw EngineFailure(message: "Preview export requires a reduced preview of a large image.")
             }
             let available = Self.rawDecodeMemoryBudget
             let preview = try self.renderNow(asset: asset, settings: settings, token: token)
             guard self.info["sourceRevision"] as? String == source.sourceRevision,
                   self.info["decoderIdentity"] as? String == identity,
-                  self.info["isProxy"] as? Bool == true, self.info["canExportFullResolution"] as? Bool == false,
                   self.info["width"] as? Int == source.width, self.info["height"] as? Int == source.height else {
                 throw EngineFailure(message: "The source or decoder changed. Reopen the image before saving its preview.")
             }
@@ -347,8 +433,9 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
             }
             let previewInfo = self.info
             if !asset.isSigmaRAW {
-                try AppleRAW.validateFullExport(width: self.info["width"] as? Int ?? 0,
-                                                height: self.info["height"] as? Int ?? 0)
+                let width = self.info["width"] as? Int ?? 0, height = self.info["height"] as? Int ?? 0
+                try AppleRAW.validateFullExport(width: width, height: height)
+                try self.validateGPUSize(width: width, height: height)
             }
             defer { if !asset.isSigmaRAW { self.dropPixels() } }
             if !asset.isSigmaRAW {
@@ -362,10 +449,12 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let stem = URL(fileURLWithPath: asset.name).deletingPathExtension().lastPathComponent
             let output = directory.appendingPathComponent("\(stem)-\(UUID().uuidString).\(format.fileExtension)")
-            let available = UInt64(os_proc_available_memory())
+            let available = Self.rawDecodeMemoryBudget
             let pixels = UInt64(self.info["width"] as? Int ?? 0) * UInt64(self.info["height"] as? Int ?? 0)
-            let estimatedExtra = pixels * 24 + 64 * 1024 * 1024
-            guard available == 0 || available >= estimatedExtra else {
+            // The prepared RGB is resident. Leave room for the GPU texture, tiled render, resize and encoder.
+            let bytesPerPixel: UInt64 = options.fit ? 50 : (asset.isSigmaRAW ? 24 : 32)
+            let estimatedExtra = pixels * bytesPerPixel + (asset.isSigmaRAW ? 64 : 128) * 1024 * 1024
+            guard available >= estimatedExtra else {
                 throw EngineFailure(message: "Not enough available memory for a full-resolution export. Close other apps and try again.")
             }
             let interval = AppMetrics.signposter.beginInterval("Export")
@@ -412,7 +501,14 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
 
     static func canReuseSession(current: AppleRAW.DecodeMode?, requested: AppleRAW.DecodeMode,
                                 reuseAnyMode: Bool) -> Bool {
-        current != nil && (reuseAnyMode || current == requested)
+        guard let current else { return false }
+        if reuseAnyMode || current == requested { return true }
+        guard case .detail(let wanted) = requested else { return false }
+        switch current {
+        case .preview: return wanted <= AppleRAW.previewMaximumEdge
+        case .detail(let edge): return edge >= wanted
+        case .full: return true
+        }
     }
 
     private func open(_ asset: ImportedAsset, token: OpaquePointer,
@@ -429,8 +525,11 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
                settings == nil || (requested ?? asShot) == (sessionWhiteBalance ?? asShot) { return }
         }
         if x3f_cancel_is_set(token) { throw CancellationError() }
-        // Keep the last verified source identity even if the replacement decode fails or is cancelled.
-        dropPixels()
+        // Keep the small fit session during speculative zoom; its memory is already excluded from live headroom.
+        switch (sessionMode, mode) {
+        case (.preview, .detail) where sourceID == asset.id: break
+        default: dropPixels()
+        }
         let interval = AppMetrics.signposter.beginInterval("Prepare")
         defer { AppMetrics.signposter.endInterval("Prepare", interval) }
         var opened: OpaquePointer?
@@ -470,9 +569,11 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
                 throw EngineFailure(message: "The engine returned invalid image metadata.")
             }
             if !asset.isSigmaRAW, sourceID == asset.id, !Self.sameSource(info, metadata) {
+                dropPixels()
                 throw EngineFailure(message: "The source or decoder changed. Reopen the image before editing.")
             }
             if x3f_cancel_is_set(token) { throw CancellationError() }
+            x3f_session_free(session)
             session = opened
             sessionWhiteBalance = requested
             sourceID = asset.id
@@ -525,26 +626,20 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
         }
     }
 
-    private func perform<T>(allowInactiveValidation: Bool = false, _ work: @escaping (OpaquePointer) throws -> T) async throws -> T {
+    private func perform<T>(allowInactiveValidation: Bool = false, job: EngineJob? = nil,
+                            _ work: @escaping (OpaquePointer) throws -> T) async throws -> T {
         let scheduledEpoch = lock.withLock { epoch }
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                guard let token = x3f_cancel_new() else {
-                    continuation.resume(throwing: EngineFailure(message: "Could not allocate a cancellation token."))
-                    return
-                }
-                self.lock.lock()
-                let allowed = (self.enabled || allowInactiveValidation) && self.epoch == scheduledEpoch
-                if allowed { self.activeToken = token }
-                self.lock.unlock()
-                defer {
-                    self.lock.withLock { self.activeToken = nil }
-                    x3f_cancel_free(token)
-                }
-                guard allowed else { continuation.resume(throwing: CancellationError()); return }
-                do { continuation.resume(returning: try work(token)) }
-                catch { continuation.resume(throwing: error) }
+        let job = try job ?? EngineJob()
+        return try await serial {
+            let allowed = self.lock.withLock {
+                guard (self.enabled || allowInactiveValidation), self.epoch == scheduledEpoch,
+                      !x3f_cancel_is_set(job.token) else { return false }
+                self.activeJob = job
+                return true
             }
+            guard allowed else { throw CancellationError() }
+            defer { self.lock.withLock { self.activeJob = nil } }
+            return try work(job.token)
         }
     }
 }

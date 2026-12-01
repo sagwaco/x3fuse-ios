@@ -1,6 +1,6 @@
 //! Configurable rendered JPEG and TIFF exports. Legacy C entry points remain unchanged.
 use super::{
-    check, exists, ffi, fs, invalid, publish, session, text, token, Result, X3fCancel, X3fSession,
+    check, exists, ffi, invalid, publish, session, text, token, Result, X3fCancel, X3fSession,
 };
 use serde::Deserialize;
 use std::{ffi::c_char, path::Path, sync::atomic::AtomicBool};
@@ -77,7 +77,7 @@ pub unsafe extern "C" fn x3f_session_export_rendered(
         check(cancel)?;
         publish(&target, replace, cancel, |temp| -> Result<()> {
             match options.format {
-                Format::Jpeg => fs::write(temp, image.jpeg(options.jpeg_quality)?)?,
+                Format::Jpeg => image.write_jpeg(temp, options.jpeg_quality)?,
                 Format::Tiff => image.write_tiff(temp, options.compress, cancel)?,
             }
             Ok(())

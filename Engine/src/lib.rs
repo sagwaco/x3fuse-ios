@@ -527,25 +527,30 @@ impl Session {
         max_edge: u32,
         cancel: &AtomicBool,
     ) -> Result<(Vec<u8>, u32, u32)> {
+        rgba_frame(self.preview(json, None, max_edge, cancel)?)
+    }
+
+    fn preview(
+        &mut self,
+        json: &str,
+        region: Option<Crop>,
+        max_edge: u32,
+        cancel: &AtomicBool,
+    ) -> Result<x3f_render::RenderedImage> {
+        check(cancel)?;
         if !(1..=4096).contains(&max_edge) {
             return Err(invalid("max_edge must be 1..4096"));
         }
-        let image = self.render_with(
+        self.render_with(
             json,
             RenderOptions {
                 max_dimension: Some(max_edge),
+                region,
                 rgba8: true,
                 ..Default::default()
             },
             cancel,
-        )?;
-        let Pixels::Rgba8(frame) = image.data else {
-            return Err(Error(X3F_ERR_INTERNAL, "Expected an RGBA8 frame".into()));
-        };
-        if frame.len() != FRAME_HEADER + image.width as usize * image.height as usize * 4 {
-            return Err(Error(X3F_ERR_INTERNAL, "Frame size mismatch".into()));
-        }
-        Ok((frame, image.width, image.height))
+        )
     }
 
     fn check_full_resolution(&self) -> Result<()> {
@@ -574,10 +579,8 @@ impl Session {
         exists(&target, replace)?;
         let image = self.render_with(json, RenderOptions::default(), cancel)?;
         check(cancel)?;
-        let bytes = image.jpeg(quality)?;
-        drop(image);
         publish(&target, replace, cancel, |temp| {
-            fs::write(temp, &bytes)?;
+            image.write_jpeg(temp, quality)?;
             Ok(())
         })
     }
@@ -755,6 +758,15 @@ fn publish_staged(
 pub struct X3fSession(Mutex<Session>);
 pub struct X3fCancel(AtomicBool);
 
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct X3fRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 #[repr(C)]
 pub struct X3fFrame {
     pub bytes: *const u8,
@@ -828,6 +840,22 @@ fn session<'a>(session: *const X3fSession) -> Result<std::sync::MutexGuard<'a, S
 #[no_mangle]
 pub extern "C" fn x3f_render_version() -> u32 {
     RENDER_VERSION
+}
+
+/// # Safety
+/// `error` is writable or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn x3f_renderer_validate_source_size(
+    width: u32,
+    height: u32,
+    error: *mut *mut c_char,
+) -> i32 {
+    ffi(error, || {
+        apple_raw::apple_pixel_count(width, height)?;
+        renderer()?
+            .validate_source_size(width, height)
+            .map_err(|e| Error(X3F_ERR_UNSUPPORTED, e.to_string()))
+    })
 }
 
 #[no_mangle]
@@ -925,16 +953,76 @@ pub unsafe extern "C" fn x3f_session_render(
         // SAFETY: the caller passes a string or NULL.
         let json = unsafe { text(recipe_json, "recipe_json") }?;
         let none = AtomicBool::new(false);
-        let (frame, width, height) = session(s)?.render(json, max_edge, token(cancel, &none))?;
-        let frame = Box::new(frame);
-        *out = X3fFrame {
-            bytes: frame[FRAME_HEADER..].as_ptr(),
-            len: frame.len() - FRAME_HEADER,
+        *out = X3fFrame::owned(session(s)?.render(json, max_edge, token(cancel, &none))?);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// See the header. `out` and `placement` are independent writable outputs.
+#[no_mangle]
+pub unsafe extern "C" fn x3f_session_render_region(
+    s: *mut X3fSession,
+    recipe_json: *const c_char,
+    region: X3fRegion,
+    max_edge: u32,
+    cancel: *const X3fCancel,
+    out: *mut X3fFrame,
+    placement: *mut X3fRegion,
+    error: *mut *mut c_char,
+) -> i32 {
+    ffi(error, || {
+        // SAFETY: the caller provides writable outputs or NULL.
+        unsafe {
+            if !out.is_null() {
+                out.write(X3fFrame::EMPTY);
+            }
+            if !placement.is_null() {
+                placement.write(X3fRegion::default());
+            }
+        }
+        if out.is_null() || placement.is_null() {
+            return Err(invalid("out and placement are required"));
+        }
+        let X3fRegion {
+            x,
+            y,
             width,
             height,
-            stride: width * 4,
-            owner: Box::into_raw(frame).cast(),
+        } = region;
+        let crop = Crop {
+            x,
+            y,
+            width,
+            height,
         };
+        crop.validate().map_err(invalid)?;
+        if x >= 1. || y >= 1. || x + width > 1. || y + height > 1. {
+            return Err(invalid("Region extends beyond the edited image"));
+        }
+        // SAFETY: the caller passes a string or NULL.
+        let json = unsafe { text(recipe_json, "recipe_json") }?;
+        let none = AtomicBool::new(false);
+        let image = session(s)?.preview(json, Some(crop), max_edge, token(cancel, &none))?;
+        let Crop {
+            x,
+            y,
+            width,
+            height,
+        } = image
+            .region
+            .ok_or_else(|| Error(X3F_ERR_INTERNAL, "Missing region placement".into()))?;
+        let frame = X3fFrame::owned(rgba_frame(image)?);
+        // SAFETY: both outputs checked above.
+        unsafe {
+            *placement = X3fRegion {
+                x,
+                y,
+                width,
+                height,
+            };
+            *out = frame;
+        }
         Ok(())
     })
 }
@@ -1287,7 +1375,29 @@ pub unsafe extern "C" fn x3f_sidecar_write(
     })
 }
 
+fn rgba_frame(image: x3f_render::RenderedImage) -> Result<(Vec<u8>, u32, u32)> {
+    let Pixels::Rgba8(frame) = image.data else {
+        return Err(Error(X3F_ERR_INTERNAL, "Expected an RGBA8 frame".into()));
+    };
+    if frame.len() != FRAME_HEADER + image.width as usize * image.height as usize * 4 {
+        return Err(Error(X3F_ERR_INTERNAL, "Frame size mismatch".into()));
+    }
+    Ok((frame, image.width, image.height))
+}
+
 impl X3fFrame {
+    fn owned((frame, width, height): (Vec<u8>, u32, u32)) -> Self {
+        let frame = Box::new(frame);
+        Self {
+            bytes: frame[FRAME_HEADER..].as_ptr(),
+            len: frame.len() - FRAME_HEADER,
+            width,
+            height,
+            stride: width * 4,
+            owner: Box::into_raw(frame).cast(),
+        }
+    }
+
     const EMPTY: Self = Self {
         bytes: ptr::null(),
         len: 0,

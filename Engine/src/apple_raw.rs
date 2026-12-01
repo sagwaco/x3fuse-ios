@@ -235,6 +235,13 @@ fn check_source_format(
     Ok(())
 }
 
+pub(super) fn apple_pixel_count(width: u32, height: u32) -> Result<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&n| (1..=100_000_000).contains(&n))
+        .ok_or_else(|| invalid("Apple image dimensions must be 1..100,000,000 pixels"))
+}
+
 /// # Safety
 /// See the public header. The buffer is borrowed only for this call.
 #[no_mangle]
@@ -266,24 +273,18 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
         }
         let m: Metadata =
             serde_json::from_str(json).map_err(|e| invalid(format!("Apple RAW: {e}")))?;
-        let pixels = (m.width as usize)
-            .checked_mul(m.height as usize)
-            .filter(|&n| n > 0 && n <= 24_000_000)
-            .ok_or_else(|| invalid("Apple RAW dimensions exceed 24 MP"))?;
+        let pixels = apple_pixel_count(m.width, m.height)?;
         let original = match (m.original_width, m.original_height) {
             (None, None) => (m.width, m.height),
-            (Some(w), Some(h))
-                if w >= m.width && h >= m.height && u64::from(w) * u64::from(h) <= 100_000_000 =>
-            {
+            (Some(w), Some(h)) if w >= m.width && h >= m.height => {
+                apple_pixel_count(w, h)?;
                 (w, h)
             }
             _ => return Err(invalid("Invalid Apple RAW original dimensions")),
         };
         let kind = decoder_kind(&m.decoder_identity)
             .ok_or_else(|| invalid("Unknown image decoder identity"))?;
-        if m.width == 0
-            || m.height == 0
-            || !(1..=8).contains(&m.orientation)
+        if !(1..=8).contains(&m.orientation)
             || !m.baseline_exposure.is_finite()
             || !m.as_shot_temperature.is_finite()
             || m.as_shot_temperature <= 0.
@@ -791,12 +792,21 @@ mod tests {
     }
 
     #[test]
+    fn admits_full_apple_pixels_through_100_mp() {
+        assert_eq!(apple_pixel_count(9504, 6336).unwrap(), 60_217_344);
+        assert_eq!(apple_pixel_count(10000, 10000).unwrap(), 100_000_000);
+        for (w, h) in [(1, 100_000_001), (u32::MAX, u32::MAX), (0, 10000)] {
+            assert!(apple_pixel_count(w, h).is_err());
+        }
+    }
+
+    #[test]
     fn invalid_bridge_inputs_and_cancel() {
         let f = Fixture::new("invalid");
         let m = f.metadata();
         for (key, value) in [
             ("width", json!(0)),
-            ("height", json!(24_000_001)),
+            ("height", json!(50_000_001)),
             ("orientation", json!(9)),
             ("sourceRevision", json!("bad")),
             ("decoderIdentity", json!("apple-raw-v1:")),

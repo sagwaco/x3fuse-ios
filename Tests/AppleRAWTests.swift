@@ -45,6 +45,45 @@ final class AppleRAWTests: XCTestCase {
             checkCancellation: { throw CancellationError() }))
     }
 
+    func testScaledRAWRemovesOnlyWhollyUncoveredRoundedEdge() throws {
+        // Same 12500:8000 sensor and .08-pixel tail as a 3072x1967 CI render, without a 100MB test bitmap.
+        for portrait in [false, true] {
+            let plan = try AppleRAW.decodePlan(width: portrait ? 8000 : 12500, height: portrait ? 12500 : 8000,
+                                               mode: .detail(maximumEdge: 122))
+            let w = portrait ? 79 : 122, h = portrait ? 122 : 79
+            let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+            func render(edgeAlpha: Float, hole: Bool = false, wrongEdge: Bool = false) throws -> ([Float], Int, Int) {
+                var samples = [Float]()
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let edge = portrait ? x == (wrongEdge ? 0 : w - 1) : y == (wrongEdge ? h - 1 : 0)
+                        let a: Float = edge ? edgeAlpha : hole && x == 4 && y == 4 ? 0 : 1
+                        samples += [Float(x) / 128 * a, Float(y) / 128 * a, 0, a]
+                    }
+                }
+                let image = CIImage(bitmapData: samples.withUnsafeBytes { Data($0) }, bytesPerRow: w * 16,
+                                    size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: colorSpace)
+                return try AppleRAW.linearPixels(image, plan: plan, availableMemory: .max,
+                                                 normalizeCoverage: true, checkCancellation: {})
+            }
+            let (rgba, width, height) = try render(edgeAlpha: 0)
+            XCTAssertEqual(width, portrait ? w - 1 : w)
+            XCTAssertEqual(height, portrait ? h : h - 1)
+            XCTAssertEqual(rgba.count, width * height * 4)
+            for y in [0, height / 2, height - 1] {
+                let p = ((width - 1) + y * width) * 4
+                XCTAssertEqual(rgba[p], Float(width - 1) / 128, accuracy: 0.0001)
+                XCTAssertEqual(rgba[p + 1], Float(portrait ? y : y + 1) / 128, accuracy: 0.0001)
+            }
+            let (partial, pw, ph) = try render(edgeAlpha: 0.375)
+            XCTAssertEqual(pw, w)
+            XCTAssertEqual(ph, h)
+            XCTAssertEqual(partial[(w - 1) * 4 + 3], 1)
+            XCTAssertThrowsError(try render(edgeAlpha: 0, hole: true))
+            XCTAssertThrowsError(try render(edgeAlpha: 0, wrongEdge: true))
+        }
+    }
+
     func testDecoderSelectionKeepsDNGAndRejectsNativeFallback() throws {
         let native = CIRAWDecoderVersion(rawValue: "8")
         let older = CIRAWDecoderVersion(rawValue: "7.dng")
@@ -93,8 +132,10 @@ final class AppleRAWTests: XCTestCase {
         for active: [Any] in [[0, 0, Double.nan, 720], [0, 0, true, 720], [0, 0, "640", 720], [0, 0, 0, 720]] {
             XCTAssertThrowsError(try AppleRAW.dimensions(dng: [kCGImagePropertyDNGActiveArea as String: active], extent: extent, availableMemory: .max))
         }
-        XCTAssertThrowsError(try AppleRAW.dimensions(dng: [kCGImagePropertyDNGActiveArea as String: [0, 0, 5000, 5000]],
-            extent: CGRect(x: 0, y: 0, width: 5000, height: 5000), availableMemory: .max))
+        XCTAssertNoThrow(try AppleRAW.dimensions(dng: [kCGImagePropertyDNGActiveArea as String: [0, 0, 10000, 10000]],
+            extent: CGRect(x: 0, y: 0, width: 10000, height: 10000), availableMemory: .max))
+        XCTAssertThrowsError(try AppleRAW.dimensions(dng: [kCGImagePropertyDNGActiveArea as String: [0, 0, 1, 100_000_001]],
+            extent: CGRect(x: 0, y: 0, width: 100_000_001, height: 1), availableMemory: .max))
         XCTAssertNoThrow(try AppleRAW.validateVersion([1, 4]))
         for version: Any in [[1, 8], [2, 0], [1, true], [1], "1.4"] {
             XCTAssertThrowsError(try AppleRAW.validateVersion(version))
@@ -153,7 +194,7 @@ final class AppleRAWTests: XCTestCase {
                 try tiffFixture(rawCrop: cropped, rawUserCrop: userCrop).write(to: url)
                 let source = try AppleRAW.sourceGeometry(url, checkCancellation: {})
                 let size = CGSize(width: cropped ? 480 : 960, height: cropped ? 400 : 800)
-                for mode in [AppleRAW.DecodeMode.preview, .full] {
+                for mode in [AppleRAW.DecodeMode.preview, .detail(maximumEdge: 512), .full] {
                     let plan = try AppleRAW.decodePlan(dng: source.dng, nativeSize: size, mode: mode)
                     XCTAssertEqual(plan.width, Int(size.width))
                     XCTAssertEqual(plan.height, Int(size.height))
@@ -233,14 +274,57 @@ final class AppleRAWTests: XCTestCase {
         XCTAssertThrowsError(try plan.outputDimensions(CGRect(x: 0, y: 0, width: 720.5, height: 640), availableMemory: .max))
     }
 
-    func testFullExportRequiresNativeDecodeWithinSeparateCap() throws {
-        XCTAssertNoThrow(try AppleRAW.validateFullExport(width: 6000, height: 4000))
-        XCTAssertThrowsError(try AppleRAW.validateFullExport(width: 9504, height: 6336))
+    func testFullExportRequiresNativeDecodeWithin100MPCapAndMemoryBudget() throws {
+        let fullBudget: UInt64 = 128 * 1024 * 1024 + 6_400_000_000
+        XCTAssertNoThrow(try AppleRAW.validateFullExport(width: 9504, height: 6336))
+        XCTAssertEqual(try AppleRAW.decodePlan(width: 10000, height: 10000, mode: .full,
+                                               availableMemory: fullBudget).scale, 1)
+        XCTAssertThrowsError(try AppleRAW.decodePlan(width: 10000, height: 10000, mode: .full, availableMemory: fullBudget - 1))
+        XCTAssertThrowsError(try AppleRAW.validateFullExport(width: 100_000_001, height: 1))
         XCTAssertThrowsError(try AppleRAW.validateFullExport(width: Int.max, height: Int.max))
         XCTAssertThrowsError(try AppleRAW.validateFullExport(width: 1, height: 0))
         let plan = try AppleRAW.decodePlan(dng: fullCrop, nativeSize: extent.size, mode: .full)
         XCTAssertEqual(plan.scale, 1)
         XCTAssertThrowsError(try plan.outputDimensions(CGRect(x: 0, y: 0, width: 360, height: 320), availableMemory: .max))
+    }
+
+    func testDetailChoosesLargestAffordableEdgeAndNeverUpscales() throws {
+        func plan(_ edge: Int, budget: UInt64 = .max) throws -> AppleRAW.DecodePlan {
+            try AppleRAW.decodePlan(width: 10000, height: 8000, mode: .detail(maximumEdge: edge), availableMemory: budget)
+        }
+        XCTAssertEqual(try plan(Int.max).scale, 1)
+        XCTAssertThrowsError(try plan(0))
+        // Enough for the stored 80MP raster and exactly 5000 x 4000 output pixels.
+        let budget: UInt64 = 128 * 1024 * 1024 + 1_280_000_000 + 960_000_000
+        let detail = try plan(8800, budget: budget)
+        XCTAssertEqual(detail.maximumEdge, 5000)
+        let extent = CGRect(x: 0, y: 0, width: 5000, height: 4000)
+        XCTAssertNoThrow(try detail.outputDimensions(extent, availableMemory: budget))
+        XCTAssertThrowsError(try detail.outputDimensions(extent, availableMemory: budget - 1))
+        XCTAssertLessThan(try plan(8800, budget: budget - 1).maximumEdge, 5000)
+        XCTAssertThrowsError(try plan(8800, budget: 1_280_000_000))
+        let odd = try plan(4103)
+        XCTAssertEqual(ceil(Double(odd.width) * Double(odd.scale)), 4103)
+        XCTAssertThrowsError(try odd.outputDimensions(CGRect(x: 0, y: 0, width: 4104, height: 3282), availableMemory: .max))
+    }
+
+    func testImageIODetailActuallyDecodesMorePixelsThanFit() throws {
+        let width = 4800, height = 120
+        let bytes = Data(repeating: 128, count: width * height)
+        let image = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
+            bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
+            provider: try XCTUnwrap(CGDataProvider(data: bytes as CFData)), decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        for (mode, edge) in [(AppleRAW.DecodeMode.preview, 3072), (.detail(maximumEdge: 4096), 4096), (.full, width)] {
+            let result = try ImageSourceDecoder.decode(url: url, availableMemory: .max, mode: mode, checkCancellation: {})
+            XCTAssertEqual(Int(result.metadata.width), edge)
+            XCTAssertEqual(Int(result.metadata.originalWidth), width)
+            XCTAssertEqual(result.metadata.decoderIdentity, "apple-imageio-v1:public.png")
+        }
     }
 
     func testExportReopenMustMatchPreviewAndNeverUseProxy() throws {
@@ -266,25 +350,23 @@ final class AppleRAWTests: XCTestCase {
     func testStoredSensorCapCannotBeHiddenBySmallActiveArea() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        try tiffFixture(rawCrop: false, rawUserCrop: true, storedWidth: 20000, storedHeight: 20000).write(to: url)
+        try tiffFixture(rawCrop: false, rawUserCrop: true, storedWidth: 100_000_001, storedHeight: 1,
+                        activeWidth: 1, activeHeight: 1).write(to: url)
         XCTAssertThrowsError(try AppleRAW.sourceGeometry(url, checkCancellation: {}))
     }
 
     func testFullExportCapabilityUsesStoredSensorAndLogicalCrop() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        let cases: [(UInt32, Bool)] = [(5000, false), (4000, true)]
-        for (storedHeight, expected) in cases {
-            try tiffFixture(rawCrop: false, rawUserCrop: false, storedWidth: 5000, storedHeight: storedHeight,
-                activeWidth: 5000, activeHeight: 4000).write(to: url)
-            let source = try AppleRAW.sourceGeometry(url, checkCancellation: {})
-            let plan = try AppleRAW.decodePlan(dng: source.dng, nativeSize: CGSize(width: 5000, height: 4000), mode: .preview)
-            XCTAssertEqual(source.canExportFullResolution(width: plan.width, height: plan.height), expected)
-            XCTAssertFalse(source.canExportFullResolution(width: 6000, height: 5000))
-        }
+        try tiffFixture(rawCrop: false, rawUserCrop: false, storedWidth: 10000, storedHeight: 10000,
+                        activeWidth: 5000, activeHeight: 4000).write(to: url)
+        let source = try AppleRAW.sourceGeometry(url, checkCancellation: {})
+        let plan = try AppleRAW.decodePlan(dng: source.dng, nativeSize: CGSize(width: 5000, height: 4000), mode: .preview)
+        XCTAssertTrue(source.canExportFullResolution(width: plan.width, height: plan.height))
+        XCTAssertFalse(source.canExportFullResolution(width: 100_000_001, height: 1))
     }
 
-    func testFullDecodeCapsStoredSensorEvenWhenCropIsSmall() throws {
+    func testStoredSensorMemoryIsAdmittedBeforeDecoderEvenWhenCropIsSmall() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
         try tiffFixture(rawCrop: false, rawUserCrop: true, storedWidth: 6000, storedHeight: 4001).write(to: url)
@@ -292,8 +374,11 @@ final class AppleRAWTests: XCTestCase {
         XCTAssertEqual(source.storedWidth, 6000)
         XCTAssertEqual(source.storedHeight, 4001)
         XCTAssertNoThrow(try AppleRAW.decodePlan(dng: source.dng, nativeSize: CGSize(width: 960, height: 800), mode: .preview))
-        XCTAssertThrowsError(try AppleRAW.decode(url: url, availableMemory: .max, mode: .full, checkCancellation: {})) { error in
-            XCTAssertTrue(error.localizedDescription.contains("above 24 megapixels"))
+        for mode in [AppleRAW.DecodeMode.preview, .detail(maximumEdge: 4096), .full] {
+            // 200 MiB would fit the crop alone, but not the full sensor decompression.
+            XCTAssertThrowsError(try AppleRAW.decode(url: url, availableMemory: 200 * 1024 * 1024, mode: mode, checkCancellation: {})) {
+                XCTAssertTrue($0.localizedDescription.contains("memory"))
+            }
         }
     }
 

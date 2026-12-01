@@ -74,6 +74,10 @@ typedef struct {
 
 /* Renderer output version. Use it only in preview cache keys. */
 uint32_t x3f_render_version(void);
+/* Worker-only. Checks the Apple bridge pixel count and actual GPU texture-array
+ * capacity before decoding width x height. May create the shared GPU device;
+ * does not reserve memory or guarantee enough is available. */
+X3fStatus x3f_renderer_validate_source_size(uint32_t width, uint32_t height, char **error);
 
 X3fCancel *x3f_cancel_new(void);
 /* Requests cancel. A cancelled call returns X3F_ERR_CANCELLED. */
@@ -111,7 +115,7 @@ bool x3f_cancel_is_set(const X3fCancel *cancel);
  * Optional paired originalWidth/originalHeight:u32 give the unscaled, un-oriented
  * default-cropped frame size, not the sensor active frame size;
  * omit both for full buffers. Source size must cover the decoded dimensions
- * and be at most 100,000,000 pixels. Decoded buffers are at most 24,000,000 pixels.
+ * and be at most 100,000,000 pixels, including full-resolution decoded buffers.
  * Reduced buffers cover the same default-cropped frame. Identity must not include scale.
  * Session info width/height give oriented original size; isProxy marks reduction.
  * JPEG/TIFF export from reduced buffers is unsupported. Reopen full pixels first.
@@ -283,6 +287,20 @@ X3fStatus x3f_sidecar_write(const X3fSession *session, const char *path,
 X3fStatus x3f_session_render(X3fSession *session, const char *recipe_json,
                              uint32_t max_edge, const X3fCancel *cancel,
                              X3fFrame *out, char **error);
+
+typedef struct { float x, y, width, height; } X3fRegion;
+
+/* Renders a rectangle of the EDITED output (after recipe crop/rotation), not a
+ * replacement recipe crop. Coordinates are normalized, top-left, finite, with
+ * positive size and both edges inside [0,1]. max_edge (1..4096) applies to the
+ * region, not the entire photo; outward pixel snapping can add up to two pixels
+ * per axis. Proxies use logical geometry but never upscale prepared samples.
+ * Both outputs are required, zero on error. placement gives the snapped bounds
+ * to display; release out with x3f_frame_free, as for x3f_session_render. */
+X3fStatus x3f_session_render_region(X3fSession *session, const char *recipe_json,
+                                    X3fRegion region, uint32_t max_edge,
+                                    const X3fCancel *cancel, X3fFrame *out,
+                                    X3fRegion *placement, char **error);
 
 /*
  * Export rules for all formats:

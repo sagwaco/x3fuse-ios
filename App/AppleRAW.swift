@@ -31,11 +31,10 @@ struct AppleRAWImage {
 }
 
 enum AppleRAW {
-    static let maximumPixels = 24_000_000
-    static let maximumSourcePixels = 100_000_000
+    static let maximumPixels = 100_000_000
     static let previewMaximumEdge = 3072
 
-    enum DecodeMode: Equatable { case preview, full }
+    enum DecodeMode: Equatable { case preview, detail(maximumEdge: Int), full }
 
     struct WhiteBalance: Codable, Equatable {
         static let temperatureRange: ClosedRange<Double> = 2000...50000
@@ -70,8 +69,55 @@ enum AppleRAW {
     struct DecodePlan {
         let width: Int
         let height: Int
-        let scale: Float
+        let maximumEdge: Int
+        let storedPixels: Int
         var defaultUserCrop: [Double]? = nil
+
+        var scale: Float {
+            let edge = Double(max(width, height))
+            let value = Float(Double(maximumEdge) / edge)
+            return Double(value) * edge > Double(maximumEdge) ? value.nextDown : value
+        }
+
+        fileprivate func memoryNeeded(outputPixels: Int) -> UInt64 {
+            // RAW and ImageIO may decompress the whole stored source even for a small crop or thumbnail.
+            // At full size this retains the 64 B/pixel guard for decoder, float buffers and bridge copies.
+            UInt64(storedPixels) * 16 + UInt64(outputPixels) * 48 + 128 * 1024 * 1024
+        }
+
+        fileprivate var plannedMemory: UInt64 {
+            let factor = Double(scale)
+            return memoryNeeded(outputPixels: Int(ceil(Double(width) * factor)) * Int(ceil(Double(height) * factor)))
+        }
+
+        // CI can round a fractional RAW extent up, but sample no coverage at that last pixel center.
+        fileprivate func trimUncoveredEdge(_ rgba: inout [Float], width w: Int, height h: Int,
+                                           checkCancellation: () throws -> Void) throws -> (Int, Int) {
+            let expectedW = Double(width) * Double(scale), expectedH = Double(height) * Double(scale)
+            let row = h > 1 && ceil(expectedH) == Double(h) && expectedH.rounded() == Double(h - 1)
+            let column = w > 1 && ceil(expectedW) == Double(w) && expectedW.rounded() == Double(w - 1)
+            guard row || column else { return (w, h) }
+            // CI maxY is bitmap row zero; maxX is its rightmost column. Never trim partial coverage.
+            for i in 0..<(row ? w : h) {
+                if i % 4096 == 0 { try checkCancellation() }
+                let p = (row ? i : i * w + w - 1) * 4
+                guard rgba[p] == 0, rgba[p + 1] == 0, rgba[p + 2] == 0, rgba[p + 3] == 0 else { return (w, h) }
+            }
+            if row {
+                rgba.removeFirst(w * 4)
+                return (w, h - 1)
+            }
+            // Compact in place: allocating another float bitmap could exceed the admitted budget.
+            try rgba.withUnsafeMutableBytes { bytes in
+                let base = bytes.baseAddress!, rowBytes = (w - 1) * 16
+                for y in 1..<h {
+                    if y % 256 == 0 { try checkCancellation() }
+                    memmove(base + y * rowBytes, base + y * (rowBytes + 16), rowBytes)
+                }
+            }
+            rgba.removeLast(h * 4)
+            return (w - 1, h)
+        }
 
         func outputDimensions(_ extent: CGRect, availableMemory: UInt64) throws -> (Int, Int) {
             let expectedWidth = Double(width) * Double(scale)
@@ -82,21 +128,22 @@ enum AppleRAW {
                   (floor(expectedWidth)...ceil(expectedWidth)).contains(Double(extent.width)),
                   (floor(expectedHeight)...ceil(expectedHeight)).contains(Double(extent.height)),
                   extent.width <= CGFloat(width), extent.height <= CGFloat(height),
-                  scale == 1 || max(extent.width, extent.height) <= CGFloat(previewMaximumEdge),
+                  max(extent.width, extent.height) <= CGFloat(maximumEdge),
                   extent.width * extent.height <= CGFloat(maximumPixels) else {
                 throw AppleRAWError("The decoded image does not match the planned full-area dimensions.")
             }
-            let pixels = UInt64(extent.width) * UInt64(extent.height)
-            guard availableMemory >= pixels * 64 + 128 * 1024 * 1024 else {
+            guard availableMemory >= memoryNeeded(outputPixels: Int(extent.width) * Int(extent.height)) else {
                 throw AppleRAWError("Not enough available memory to decode the image.")
             }
             return (Int(extent.width), Int(extent.height))
         }
     }
 
-    static func decodePlan(dng: [String: Any], nativeSize: CGSize, mode: DecodeMode) throws -> DecodePlan {
+    static func decodePlan(dng: [String: Any], nativeSize: CGSize, mode: DecodeMode,
+                           availableMemory: UInt64 = .max, storedPixels: Int? = nil) throws -> DecodePlan {
         let (width, height) = try originalDimensions(dng: dng, extent: CGRect(origin: .zero, size: nativeSize))
-        var plan = try decodePlan(width: width, height: height, mode: mode)
+        var plan = try decodePlan(width: width, height: height, mode: mode,
+                                  availableMemory: availableMemory, storedPixels: storedPixels)
         if let value = dng[kCGImagePropertyDNGDefaultUserCrop as String] {
             let edges = try numbers(value, count: 4) // top, left, bottom, right in the decoded DefaultCrop
             guard edges.allSatisfy({ (0...1).contains($0) }), edges[0] < edges[2], edges[1] < edges[3] else {
@@ -107,21 +154,41 @@ enum AppleRAW {
         return plan
     }
 
-    static func decodePlan(width: Int, height: Int, mode: DecodeMode) throws -> DecodePlan {
-        guard width > 0, height > 0, width <= maximumSourcePixels / height else {
-            throw AppleRAWError("Sources above 100 megapixels or with invalid dimensions are not supported.")
+    static func decodePlan(width: Int, height: Int, mode: DecodeMode,
+                           availableMemory: UInt64 = .max, storedPixels: Int? = nil) throws -> DecodePlan {
+        try validateFullExport(width: width, height: height)
+        let stored = storedPixels ?? width * height
+        guard (width * height...maximumPixels).contains(stored) else {
+            throw AppleRAWError("The stored image dimensions are invalid or exceed 100 megapixels.")
         }
-        if mode == .full { try validateFullExport(width: width, height: height) }
-        var scale = mode == .preview ? min(1, Float(previewMaximumEdge) / Float(max(width, height))) : 1
-        if Double(max(width, height)) * Double(scale) > Double(previewMaximumEdge), mode == .preview {
-            scale = scale.nextDown
+        let nativeEdge = max(width, height)
+        let edge: Int
+        switch mode {
+        case .full: edge = nativeEdge
+        case .preview: edge = min(previewMaximumEdge, nativeEdge)
+        case .detail(let requested):
+            guard requested > 0 else { throw AppleRAWError("The requested detail size must be positive.") }
+            edge = min(requested, nativeEdge)
         }
-        return DecodePlan(width: width, height: height, scale: scale)
+        func plan(_ edge: Int) -> DecodePlan {
+            DecodePlan(width: width, height: height, maximumEdge: edge, storedPixels: stored)
+        }
+        if plan(edge).plannedMemory <= availableMemory { return plan(edge) }
+        // Only detail may trade resolution for memory; never silently export a proxy.
+        var low = min(previewMaximumEdge, edge), high = edge
+        guard case .detail = mode, plan(low).plannedMemory <= availableMemory else {
+            throw AppleRAWError("Not enough available memory to decode the image.")
+        }
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if plan(mid).plannedMemory <= availableMemory { low = mid } else { high = mid - 1 }
+        }
+        return plan(low)
     }
 
     static func validateFullExport(width: Int, height: Int) throws {
         guard width > 0, height > 0, width <= maximumPixels / height else {
-            throw AppleRAWError("Full-resolution JPEG and TIFF export is unavailable for images above 24 megapixels. You can still edit the image and save its recipe.")
+            throw AppleRAWError("Sources above 100 megapixels or with invalid dimensions are not supported.")
         }
     }
 
@@ -267,7 +334,7 @@ enum AppleRAW {
             throw AppleRAWError("The DNG has no proven full RAW geometry or version.")
         }
         guard storedWidth[0] > 0, storedHeight[0] > 0,
-              storedWidth[0] * storedHeight[0] <= Double(maximumSourcePixels) else {
+              storedWidth[0] * storedHeight[0] <= Double(maximumPixels) else {
             throw AppleRAWError("DNG sources above 100 megapixels are not supported.")
         }
         let active = raw[50829] ?? [0, 0, storedHeight[0], storedWidth[0]]
@@ -328,7 +395,7 @@ enum AppleRAW {
             throw AppleRAWError("The DNG active area is invalid.")
         }
         let activeWidth = active[3] - active[1], activeHeight = active[2] - active[0]
-        guard activeWidth * activeHeight <= Double(maximumSourcePixels) else {
+        guard activeWidth * activeHeight <= Double(maximumPixels) else {
             throw AppleRAWError("DNG active areas above 100 megapixels are not supported.")
         }
         let origin = dng[kCGImagePropertyDNGDefaultCropOrigin as String]
@@ -355,14 +422,14 @@ enum AppleRAW {
         }
         guard extent.origin.x.isFinite, extent.origin.y.isFinite, extent.width.isFinite, extent.height.isFinite,
               extent.origin == .zero, extent.width == width, extent.height == height,
-              width * height <= Double(maximumSourcePixels) else {
+              width * height <= Double(maximumPixels) else {
             throw AppleRAWError("The RAW native size does not match the validated DNG default crop.")
         }
         return (Int(width), Int(height))
     }
 
     static func dimensions(dng: [String: Any], extent: CGRect, availableMemory: UInt64) throws -> (Int, Int) {
-        let plan = try decodePlan(dng: dng, nativeSize: extent.size, mode: .full)
+        let plan = try decodePlan(dng: dng, nativeSize: extent.size, mode: .full, availableMemory: availableMemory)
         return try plan.outputDimensions(extent, availableMemory: availableMemory)
     }
 
@@ -440,13 +507,14 @@ enum AppleRAW {
     }
 
     static func linearPixels(_ image: CIImage, plan: DecodePlan, availableMemory: UInt64,
-                             normalizeCoverage: Bool, checkCancellation: () throws -> Void) throws -> [Float] {
+                             normalizeCoverage: Bool, checkCancellation: () throws -> Void) throws -> ([Float], Int, Int) {
         let (width, height) = try plan.outputDimensions(image.extent, availableMemory: availableMemory)
         guard let colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else {
             throw AppleRAWError("The linear RAW color space is unavailable.")
         }
-        let context = CIContext(options: [.workingColorSpace: colorSpace, .workingFormat: CIFormat.RGBAf])
+        let context = CIContext(options: [.workingColorSpace: colorSpace, .workingFormat: CIFormat.RGBAf, .cacheIntermediates: false])
         defer { context.clearCaches() }
+        try checkCancellation()
         var rgba = [Float](repeating: .nan, count: width * height * 4)
         try checkCancellation()
         rgba.withUnsafeMutableBytes { pixels in
@@ -454,8 +522,11 @@ enum AppleRAW {
                            bounds: image.extent, format: .RGBAf, colorSpace: colorSpace)
         }
         try checkCancellation()
+        let (w, h) = normalizeCoverage
+            ? try plan.trimUncoveredEdge(&rgba, width: width, height: height, checkCancellation: checkCancellation)
+            : (width, height)
         try validatePixels(&rgba, isReducedPreview: normalizeCoverage, checkCancellation: checkCancellation)
-        return rgba
+        return (rgba, w, h)
     }
 
     // Call this helper on a background serial queue.
@@ -465,15 +536,12 @@ enum AppleRAW {
             try checkCancellation()
             let revision = try sourceHash(url, checkCancellation: checkCancellation)
             let source = try sourceGeometry(url, checkCancellation: checkCancellation)
-            if mode == .full { try validateFullExport(width: source.storedWidth, height: source.storedHeight) }
             let active = try numbers(source.dng[kCGImagePropertyDNGActiveArea as String], count: 4)
             let cropSize = try numbers(source.dng[kCGImagePropertyDNGDefaultCropSize as String]
                 ?? [active[3] - active[1], active[2] - active[0]], count: 2)
             let sourceSize = CGSize(width: cropSize[0], height: cropSize[1])
-            let plan = try decodePlan(dng: source.dng, nativeSize: sourceSize, mode: mode)
-            _ = try plan.outputDimensions(CGRect(x: 0, y: 0,
-                width: ceil(Double(plan.width) * Double(plan.scale)),
-                height: ceil(Double(plan.height) * Double(plan.scale))), availableMemory: availableMemory)
+            let plan = try decodePlan(dng: source.dng, nativeSize: sourceSize, mode: mode,
+                                      availableMemory: availableMemory, storedPixels: source.storedWidth * source.storedHeight)
             try checkCancellation()
             guard let raw = CIRAWFilter(imageURL: url) else {
                 throw AppleRAWError("Apple RAW does not support this DNG.")
@@ -500,9 +568,8 @@ enum AppleRAW {
             try checkCancellation()
             guard let image = raw.outputImage else { throw AppleRAWError("Apple RAW could not decode this DNG.") }
             try checkCancellation()
-            let rgba = try linearPixels(image, plan: plan, availableMemory: availableMemory,
-                                        normalizeCoverage: plan.scale < 1, checkCancellation: checkCancellation)
-            let width = Int(image.extent.width), height = Int(image.extent.height)
+            let (rgba, width, height) = try linearPixels(image, plan: plan, availableMemory: availableMemory,
+                normalizeCoverage: plan.scale < 1, checkCancellation: checkCancellation)
             guard try sourceHash(url, checkCancellation: checkCancellation) == revision else {
                 throw AppleRAWError("The DNG changed during decoding. The source was kept unchanged.")
             }

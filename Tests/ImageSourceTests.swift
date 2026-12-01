@@ -173,45 +173,129 @@ final class ImageSourceTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [url.lastPathComponent])
     }
 
-    func testLargePhotoCanOnlyExportExplicitPreviewJPEG() async throws {
-        // A 1-bit gray TIFF exercises the real >24MP boundary with a 3MB fixture.
-        let width = 6000, height = 4001, stride = width / 8
-        let bytes = Data(repeating: 255, count: stride * height)
+    // A 128x128 asymmetric stamp disappears when the source is downsampled to a proxy.
+    private func stampByte(block: Int, y: Int) -> UInt8 {
+        UInt8(truncatingIfNeeded: (block * 83 + y * 149) ^ (y >> 2))
+    }
+
+    private func expectedRed(x: Int, y: Int) -> Int {
+        // White under the tests' -2 EV edit is linear 0.25, or sRGB 137.
+        stampByte(block: x / 8, y: y) & (0x80 >> (x % 8)) == 0 ? 0 : 137
+    }
+
+    private func stampedTIFF(width: Int, height: Int) throws -> URL {
+        let stride = (width + 7) / 8
+        var bytes = Data(repeating: 255, count: stride * height)
+        for y in 0..<128 {
+            for block in 0..<16 { bytes[y * stride + block] = stampByte(block: block, y: y) }
+        }
         let image = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 1, bitsPerPixel: 1,
             bytesPerRow: stride, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
             provider: try XCTUnwrap(CGDataProvider(data: bytes as CFData)), decode: nil, shouldInterpolate: false, intent: .defaultIntent))
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("tif")
-        defer { try? FileManager.default.removeItem(at: url) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: 6,
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 5]] as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return url
+    }
+
+    func testDetailResolvesNativePixelsInEditedOutputCoordinates() async throws {
+        let url = try stampedTIFF(width: 8192, height: 256)
         let asset = try AssetStore.application.importFile(url)
         defer { try? FileManager.default.removeItem(at: asset.sourceURL(in: AssetStore.application.root).deletingLastPathComponent()) }
         let engine = EngineWorker()
         defer { engine.releaseSession() }
         let info = try await engine.prepare(asset: asset)
-        XCTAssertEqual(info.height, width)
         XCTAssertTrue(info.isProxy)
-        XCTAssertFalse(info.canExportFullResolution)
+        var edit = info.defaultRecipe
+        edit.exposure = -2
+        edit["sharpen"] = 0
+        for cropped in [false, true] {
+            // EXIF 6 makes the uncropped output 256x8192. Crop first, then turn clockwise again.
+            if cropped {
+                edit.fields["crop"] = CropRect(x: 0.5, y: 32.0 / 8192, width: 0.5, height: 128.0 / 8192).json
+                edit.fields["rotation"] = .integer(1)
+            }
+            let region = cropped ? CGRect(x: 96.0 / 128, y: 64.0 / 128, width: 32.0 / 128, height: 64.0 / 128)
+                                : CGRect(x: 160.0 / 256, y: 32.0 / 8192, width: 32.0 / 256, height: 64.0 / 8192)
+            var request = region
+            if cropped { // A tiny viewport rounding excess must be clamped before the strict Rust ABI.
+                request.size.width += 0.0000004
+                request.size.height += 0.0000004
+            }
+            let detail = try await engine.renderDetail(asset: asset, settings: edit, source: info, region: request, maxEdge: 64)
+            XCTAssertEqual(detail.region, region)
+            let frame = detail.frame
+            guard frame.width == 32, frame.height == 64 else {
+                return XCTFail("Expected a native 32x64 region, got \(frame.width)x\(frame.height)")
+            }
+            var maxError = 0
+            for y in 0..<64 {
+                for x in 0..<32 {
+                    let expected = cropped ? expectedRed(x: 63 - x, y: 63 - y) : expectedRed(x: 32 + y, y: 95 - x)
+                    maxError = max(maxError, abs(Int(frame.pixels[y * frame.bytesPerRow + x * 4]) - expected))
+                }
+            }
+            XCTAssertLessThanOrEqual(maxError, 2, "Detail did not resolve the edited source at native scale (cropped: \(cropped))")
+        }
+    }
+
+    func testLargePhotoExportsNativeJPEGAndTIFFAlongsideExplicitPreview() async throws {
+        let hundredMP = ProcessInfo.processInfo.environment["X3FUSE_TEST_100MP"] == "1"
+        let width = hundredMP ? 12500 : 6000, height = hundredMP ? 8000 : 4001
+        let url = try stampedTIFF(width: width, height: height)
+        let bytes = try Data(contentsOf: url), asset = try AssetStore.application.importFile(url)
+        let copy = asset.sourceURL(in: AssetStore.application.root)
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        let engine = EngineWorker()
+        defer { engine.releaseSession() }
+        let info = try await engine.prepare(asset: asset)
+        XCTAssertEqual([info.width, info.height], [height, width])
+        XCTAssertTrue(info.isProxy)
+        XCTAssertTrue(info.canExportFullResolution)
         var wrong = info
         wrong.decoderIdentity = "another decoder"
         do {
             _ = try await engine.exportPreview(asset: asset, settings: info.defaultRecipe, source: wrong)
             XCTFail("Expected source check")
         } catch { XCTAssertTrue(error.localizedDescription.contains("changed")) }
-        do {
-            _ = try await engine.export(asset: asset, settings: info.defaultRecipe, format: .jpeg)
-            XCTFail("Expected full export limit")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("24 megapixels")) }
         var edit = info.defaultRecipe
         edit.exposure = -2
+        edit["sharpen"] = 0
         let out = try await engine.exportPreview(asset: asset, settings: edit, source: info).url
         defer { try? FileManager.default.removeItem(at: out) }
         let small = try ImageSourceDecoder.decode(url: out, availableMemory: .max, mode: .full, checkCancellation: {})
         XCTAssertEqual(small.metadata.height, 1536)
-        XCTAssertEqual(small.metadata.width, 1024)
-        XCTAssertTrue(out.lastPathComponent.contains("preview-1024x1536"))
+        let previewWidth = Int((1536.0 * Double(height) / Double(width)).rounded())
+        XCTAssertEqual(Int(small.metadata.width), previewWidth)
+        XCTAssertTrue(out.lastPathComponent.contains("preview-\(previewWidth)x1536"))
+        XCTAssertEqual(small.metadata.decoderIdentity, "apple-imageio-v1:\(UTType.jpeg.identifier)")
         XCTAssertEqual(small.rgba[0], 0.25, accuracy: 0.015)
+
+        for format: ExportFormat in [.jpeg, .tiff] {
+            let full = try await engine.export(asset: asset, settings: edit, format: format).url
+            defer { try? FileManager.default.removeItem(at: full) }
+            XCTAssertNotEqual(full, out)
+            try autoreleasepool {
+                let source = try XCTUnwrap(CGImageSourceCreateWithURL(full as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary))
+                XCTAssertEqual(CGImageSourceGetType(source) as String?, (format == .jpeg ? UTType.jpeg : .tiff).identifier)
+                let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+                XCTAssertEqual([image.width, image.height], [height, width])
+                XCTAssertEqual(image.bitsPerComponent, format == .jpeg ? 8 : 16)
+                // A native scanline through the rotated stamp distinguishes source detail from an enlarged preview.
+                let row = try XCTUnwrap(image.cropping(to: CGRect(x: height - 96, y: 32, width: 64, height: 1)))
+                let context = try XCTUnwrap(CGContext(data: nil, width: 64, height: 1, bitsPerComponent: 8, bytesPerRow: 256,
+                    space: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+                context.draw(row, in: CGRect(x: 0, y: 0, width: 64, height: 1))
+                let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+                let errors = (0..<64).map { abs(Int(pixels[$0 * 4]) - expectedRed(x: 32, y: 95 - $0)) }
+                XCTAssertLessThanOrEqual(errors.max() ?? 255, format == .jpeg ? 15 : 2, format.rawValue)
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        XCTAssertEqual(try Data(contentsOf: copy), bytes)
     }
 
     // A single linear RGB strip, using the public DNG SDK's 05_PGTM2_unsigned8 calibration.
@@ -343,6 +427,37 @@ final class ImageSourceTests: XCTestCase {
         }
         XCTAssertEqual(try AppleRAW.sourceHash(copy) {}, hash)
         XCTAssertEqual(try AppleRAW.sourceHash(url) {}, hash)
+    }
+
+    func testFailedDetailDecodeKeepsFitSessionForPendingSave() async throws {
+        let asset = try AssetStore.application.importFile(stampedTIFF(width: 4096, height: 128))
+        defer { try? FileManager.default.removeItem(at: asset.sourceURL(in: AssetStore.application.root).deletingLastPathComponent()) }
+        let engine = EngineWorker()
+        defer { engine.releaseSession() }
+        let info = try await engine.prepare(asset: asset)
+        XCTAssertTrue(info.isProxy)
+        var invalid = info.defaultRecipe
+        invalid.temperature = 2850 // ImageIO rejects the RAW override during the higher-resolution reopen.
+        do {
+            _ = try await engine.renderDetail(asset: asset, settings: invalid, source: info,
+                                              region: CGRect(x: 0, y: 0, width: 0.25, height: 0.25), maxEdge: 1024)
+            XCTFail("Expected the speculative detail decode to fail")
+        } catch { XCTAssertTrue(error.localizedDescription.lowercased().contains("white balance"), error.localizedDescription) }
+
+        // Inactive saves may validate against resident pixels but may not start a new decode.
+        engine.setActive(false)
+        do {
+            defer { engine.setActive(true) }
+            let doc = RecipeDocument(version: 3, sourceRevision: info.sourceRevision, recipe: info.defaultRecipe, decoderIdentity: info.decoderIdentity)
+            let saved = try await engine.validateDocument(asset: asset, json: doc.json, previous: nil)
+            XCTAssertEqual(saved.sourceRevision, info.sourceRevision)
+        }
+        do {
+            _ = try await engine.render(asset: asset, settings: invalid)
+            XCTFail("The retained fit must not bypass the white balance check")
+        } catch { XCTAssertTrue(error.localizedDescription.lowercased().contains("white balance"), error.localizedDescription) }
+        let asShot = try await engine.render(asset: asset, settings: info.defaultRecipe)
+        XCTAssertEqual(asShot.frame.height, 1536)
     }
 
     func testImageIORejectsRAWWhiteBalance() async throws {

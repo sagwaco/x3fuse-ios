@@ -102,16 +102,44 @@ final class DNGSmokeTests: XCTestCase {
         XCTAssertFalse(app.alerts.firstMatch.exists)
     }
 
+    func testZoomRendersDetailInTheVisibleRAWRegion() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let name = ProcessInfo.processInfo.environment["X3F_LARGE_DNG_UI_FIXTURE"] ?? "L1003185.DNG"
+        app.launchStudioAsset(name, tool: "light")
+        app.waitForSavedRender()
+        let canvas = app.descendants(matching: .any)["editor.preview"].firstMatch
+        let original = app.sliders["editor.exposure"].value as? String
+        let fit = NSPredicate(format: "value == 'Fit, base preview'")
+        let sharp = NSPredicate(format: "value ENDSWITH 'detail displayed'")
+        XCTAssertTrue(fit.evaluate(with: canvas))
+        let fitCapture = XCTAttachment(screenshot: app.screenshot())
+        fitCapture.name = "Fitted RAW preview"; fitCapture.lifetime = .keepAlways; add(fitCapture)
+        canvas.pinch(withScale: 3.5, velocity: 3)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: sharp, object: canvas)], timeout: 90), .completed)
+        let beforePan = canvas.screenshot().pngRepresentation
+        let center = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.press(forDuration: 0.1, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.78, dy: 0.42)))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: sharp, object: canvas)], timeout: 90), .completed)
+        XCTAssertNotEqual(canvas.screenshot().pngRepresentation, beforePan)
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "Panned RAW detail"; capture.lifetime = .keepAlways; add(capture)
+        canvas.doubleTap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: fit, object: canvas)], timeout: 10), .completed)
+        XCTAssertEqual(app.sliders["editor.exposure"].value as? String, original)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+    }
+
     func testLargeDNGPreviewAndSavedEdits() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchStudioAsset("L1003185.DNG", tool: "light")
+        let name = ProcessInfo.processInfo.environment["X3F_LARGE_DNG_UI_FIXTURE"] ?? "L1003185.DNG"
+        app.launchStudioAsset(name, tool: "light")
         let exposure = app.sliders["editor.exposure"]
         reveal(exposure, app)
         waitEnabled(exposure)
         XCTAssertFalse(app.alerts.firstMatch.exists)
         XCTAssertTrue(app.staticTexts["editor.previewSource"].exists)
-        XCTAssertTrue(app.staticTexts["editor.exportLimit"].exists)
         let original = exposure.value as? String
         exposure.adjust(toNormalizedSliderPosition: original?.hasPrefix("+") == true ? 0.4 : 0.6)
         let saved = exposure.value as? String
@@ -126,23 +154,26 @@ final class DNGSmokeTests: XCTestCase {
         XCTAssertEqual(balance.value as? String, preset)
         app.openExportMenu()
         XCTAssertTrue(app.buttons["JPEG"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["JPEG"].isEnabled)
-        XCTAssertFalse(app.buttons["16-bit TIFF (sRGB)"].isEnabled)
-        let preview = app.buttons["editor.exportPreview"]
-        XCTAssertTrue(preview.isEnabled)
-        preview.tap()
-        XCTAssertTrue(app.buttons["export.share"].waitForExistence(timeout: 90))
+        XCTAssertTrue(app.buttons["JPEG"].isEnabled)
+        XCTAssertTrue(app.buttons["16-bit TIFF (sRGB)"].isEnabled)
+        XCTAssertTrue(app.buttons["editor.exportPreview"].isEnabled)
+        app.buttons["JPEG"].tap()
+        XCTAssertTrue(app.buttons["export.share"].waitForExistence(timeout: 180))
         XCTAssertFalse(app.alerts.firstMatch.exists)
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
         app.terminate()
-        app.launchStudioAsset("L1003185.DNG", tool: "light")
+        app.launchStudioAsset(name, tool: "light")
         reveal(exposure, app)
         waitEnabled(exposure)
         XCTAssertEqual(exposure.value as? String, saved)
         app.selectStudioTool("color")
         reveal(balance, app)
         XCTAssertEqual(balance.value as? String, preset)
+        // Relaunch cleared the previous Share link, so this one can only belong to the TIFF.
+        app.openExportMenu()
+        app.buttons["16-bit TIFF (sRGB)"].tap()
+        XCTAssertTrue(app.buttons["export.share"].waitForExistence(timeout: 180))
         XCTAssertFalse(app.alerts.firstMatch.exists)
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "Large DNG preview and saved edits"

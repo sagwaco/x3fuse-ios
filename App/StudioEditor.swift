@@ -131,7 +131,8 @@ struct EditorView: View {
                         ProgressView("Preparing neutral sample…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 } else if let frame = displayedFrame, let id = model.selectedID {
-                    PixelView(frame: frame, sourceID: id)
+                    PixelView(frame: frame, sourceID: id, detailProvider: sheet == nil ? model.detailProvider(for: frame.id) : nil,
+                              detailEnded: { model.worker.releaseDetail(for: id) })
                         .accessibilityLabel(model.adjustmentPreview == nil ? "Edited image preview" : "Unsaved draft preview")
                         .accessibilityIdentifier("editor.preview")
                     if showingHistogram {
@@ -291,10 +292,6 @@ struct EditorView: View {
                         Text("Reduced preview of \(info.width) × \(info.height) original")
                             .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("editor.previewSource")
                     }
-                    if exportLimited {
-                        Text("Above the 24 MP full-resolution export limit. You can still save edits and export a preview JPEG.")
-                            .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("editor.exportLimit")
-                    }
                     Group {
                         switch tool {
                         case .light: lightControls
@@ -423,7 +420,7 @@ struct EditorView: View {
             Section("Rendered image") {
                 Button("JPEG") { model.export(.jpeg) }.disabled(editsLocked || exportLimited)
                 Button("16-bit TIFF (sRGB)") { model.export(.tiff) }.disabled(editsLocked || exportLimited)
-                if !sigma, exportLimited, model.imageInfo?.isProxy == true {
+                if !sigma, model.imageInfo?.isProxy == true {
                     Button("Preview JPEG (up to 1536 px)") { model.exportPreviewJPEG() }
                         .disabled(editsLocked).accessibilityIdentifier("editor.exportPreview")
                 }

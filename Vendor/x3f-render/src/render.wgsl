@@ -4,7 +4,7 @@
 // assets/PROVENANCE.md; source attribution: NOTICE.
 struct Pixels { v: array<vec4<f32>> }
 struct Table { v: array<f32> }
-struct Uniforms { v: array<vec4<f32>, 63> }
+struct Uniforms { v: array<vec4<f32>, 63>, source_size: vec4<u32> }
 @group(0) @binding(0) var<storage, read> source: Pixels;
 @group(0) @binding(1) var<storage, read> auxiliary: Pixels;
 @group(0) @binding(2) var<storage, read_write> destination: Pixels;
@@ -15,7 +15,7 @@ struct Uniforms { v: array<vec4<f32>, 63> }
 @group(0) @binding(7) var<storage, read> output_gamut: Table;
 // The highest film raw exposure of the frame, as f32 bits, from `meter`.
 @group(0) @binding(8) var<storage, read_write> frame_peak: array<atomic<u32>>;
-@group(1) @binding(0) var raw_source: texture_2d<f32>;
+@group(1) @binding(0) var raw_source: texture_2d_array<f32>;
 @group(1) @binding(1) var<storage, read_write> frame: array<u32>;
 @group(1) @binding(2) var<storage, read> fill: array<vec2<f32>>;
 
@@ -173,8 +173,11 @@ var<workgroup> group_peak: atomic<u32>;
 fn meter(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) local:u32) {
     if local==0u { atomicStore(&group_peak,0u); }
     workgroupBarrier();
-    if all(id.xy<textureDimensions(raw_source)) {
-        let texel=vec2<i32>(id.xy);let c=textureLoad(raw_source,texel,0).rgb;
+    let page=textureDimensions(raw_source);
+    let cols=(p.source_size.x-1u)/page.x+1u;
+    let origin=vec2<u32>(id.z%cols,id.z/cols)*page;
+    if all(id.xy<page) && all(origin+id.xy<p.source_size.xy) {
+        let texel=vec2<i32>(origin+id.xy);let c=textureLoad(raw_source,vec2<i32>(id.xy),i32(id.z),0).rgb;
         var gain=1.0;
         if p.v[49].x!=0.0 { gain=fill_gain(fill_x(c,texel)); }
         let raw=film_raw(adjusted(c,gain).rgb);
@@ -270,16 +273,24 @@ fn scan(@builtin(global_invocation_id) id:vec3<u32>) {
     if p.v[28].w>0.5 {xyz*=clamp(p.v[26].w*xyz.y+p.v[27].w,0.0,1.0)/(xyz.y+1e-10);}
     destination.v[i]=vec4<f32>(matrix_at(26u,xyz),select(1.0,max(0.0,dot(cmy,vec3<f32>(1.0/3.0))),silver));
 }
+// Locate each tap independently: a bilinear footprint may cross up to four layers.
+fn raw_at(at:vec2<i32>)->vec3<f32> {
+    if textureNumLayers(raw_source)==1u { return textureLoad(raw_source,at,0,0).rgb; }
+    let page=textureDimensions(raw_source);
+    let cell=vec2<u32>(at)/page;
+    let cols=(p.source_size.x-1u)/page.x+1u;
+    return textureLoad(raw_source,vec2<i32>(vec2<u32>(at)-cell*page),i32(cell.y*cols+cell.x),0).rgb;
+}
 @compute @workgroup_size(16,8)
 fn sample(@builtin(global_invocation_id) id:vec3<u32>) {
     let pos=id.xy;if !in_bounds(pos) { return; }
     let global=vec3<f32>(vec2<f32>(pos)+p.v[0].zw+0.5,1.0);
-    let bounds=vec2<i32>(textureDimensions(raw_source))-1;
+    let bounds=vec2<i32>(p.source_size.xy)-1;
     let h=vec3<f32>(dot(p.v[24].xyz,global),dot(p.v[25].xyz,global),dot(p.v[40].xyz,global));
     let at=clamp(h.xy/h.z,vec2<f32>(0),vec2<f32>(bounds));
     let lo=vec2<i32>(floor(at));let hi=min(lo+1,bounds);let f=at-vec2<f32>(lo);
-    let t0=textureLoad(raw_source,lo,0).rgb;let t1=textureLoad(raw_source,vec2<i32>(hi.x,lo.y),0).rgb;
-    let t2=textureLoad(raw_source,vec2<i32>(lo.x,hi.y),0).rgb;let t3=textureLoad(raw_source,hi,0).rgb;
+    let t0=raw_at(lo);let t1=raw_at(vec2<i32>(hi.x,lo.y));
+    let t2=raw_at(vec2<i32>(lo.x,hi.y));let t3=raw_at(hi);
     let top=t0*(1.0-f.x)+t1*f.x;let bottom=t2*(1.0-f.x)+t3*f.x;
     var gain=1.0;
     if p.v[49].x!=0.0 {

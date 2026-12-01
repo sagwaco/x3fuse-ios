@@ -55,8 +55,10 @@ Node, Vite, and Tauri are not required. Rebuild the framework after engine chang
   exports. Unrecognized files or unsupported edits block removal.
 - Tap a tile for the darkroom. On iPhone the controls sit below the canvas; with
   more width they move beside it. Pinch to zoom, drag to pan, double-tap to fit.
-  Undo/Redo groups a slider drag into one edit. Tap the chart to show the RGB
-  histogram, then use the adjacent picker for a luma waveform, RGB parade or
+  When you pause a zoom or pan, the visible part sharpens from the edited source.
+  Zooming does not change the crop or saved recipe. Undo/Redo groups a slider
+  drag into one edit. Tap the chart to show the RGB histogram, then use the
+  adjacent picker for a luma waveform, RGB parade or
   vectorscope. Scopes analyze the rendered preview.
   **Compare with Original** aligns both sides to your framing. **Image info**
   shows available capture tags such as shutter speed, ISO, lens and focal length.
@@ -232,11 +234,12 @@ the Tauri desktop application. In particular:
   LibRaw algorithms, Sigma-specific controls, or desktop RAW sidecars. Supported cameras and DNG geometries vary. Apple RAW recipes are tied
   to a validated decoder/OS identity; when an old recipe cannot be reopened,
   **Edit a New Copy** retains the original asset and saved recipe.
-- The Apple import path supports up to 100 MP with a reduced editing buffer.
-  Full-resolution JPEG/TIFF requires a supported source **at or below 24 MP**
-  and sufficient memory. Larger inputs offer an explicitly labeled preview JPEG
-  (actual rendered dimensions, at most 1536 pixels on the long edge), **not**
-  an enlarged preview passed off as a full export. See [DNG details](docs/APPLE_RAW.md).
+- Apple RAW and ImageIO sources up to **100,000,000 stored pixels** can export
+  full-resolution JPEG or 16-bit TIFF from the original when enough process
+  memory is available. Images wider or taller than one GPU texture are paged.
+  For a reduced preview, **Preview JPEG** is a separate, smaller export (up
+  to 1536 pixels on its long edge), never an automatic substitute for full
+  resolution. See [DNG details](docs/APPLE_RAW.md).
 - Calibrated camera profiles, full-spectrum mixing, a neutral white-balance
   sampler and Foveon sensor noise controls are available for compatible Sigma
   sources. They are not substituted with approximate filters on regular photos.
@@ -244,9 +247,10 @@ the Tauri desktop application. In particular:
   Quick Look, desktop localization or desktop window management. One native
   editing window supports rotation, iPad window resizing and Files drag and drop.
   Native exports use new files rather than overwriting user-selected destinations.
-- The display is a bounded preview, not a full-resolution 1:1 inspection of
-  every sensor pixel. No frame-rate, thermal budget, or iCloud/USB performance
-  claim is implied by a simulator run. See [device handoff](docs/DEVICE_CHECK.md).
+- At fit, the canvas uses a small preview. When zoomed, it renders the visible
+  region at display density, up to native detail or the resolution that fits
+  in memory. It keeps showing the base preview if more detail isn't available.
+  For hardware checks see [device handoff](docs/DEVICE_CHECK.md).
 
 The DNG smoke suite accepts a supported full-export-size fixture (default
 `accepted-linear-o1.dng`, or set the UI test runner's `X3F_DNG_UI_FIXTURE` to

@@ -1,18 +1,19 @@
 # Apple RAW DNG import
 
 CIRAWFilter runs on a serial worker and passes linear RGB to the shared Rust
-renderer. Stage 8 uses a preview with a longest edge of at most 3072 pixels for
-editing, preserving the original dimensions for crop and film effects. No LibRaw dependency was added. The original DNG is
-copied into a unique asset directory and is never changed.
+renderer. Fit-to-screen editing normally decodes up to 3072 pixels on the long
+edge and renders a base preview up to 1536. Zooming can request more source
+detail without changing the logical dimensions used for crop and film effects.
+The original DNG is copied into a unique asset directory and is never changed.
 
 ## Supported subset
 
 - Classic TIFF DNG version 1.0 through 1.7, with one full-resolution CFA or LinearRaw IFD.
-- At most 100 million stored and active pixels for preview editing. Full-resolution export remains limited to 24 million stored and output pixels, with enough available process memory.
+- At most 100,000,000 stored and logical source pixels for editing and full-resolution export, subject to available process memory. The renderer splits oversized dimensions across GPU texture pages and checks that the device can hold the page layout before full decode.
 - A valid ActiveArea, or the stored rectangle when ActiveArea is absent. Integer DefaultCrop origin and size must fit inside that area. Missing DefaultCrop is accepted only with zero active origin. The validated default crop defines the original editing frame.
 - A valid RAW IFD DefaultUserCrop is the initial **editable** crop. Its normalized top, left, bottom and right refer to the decoded DefaultCrop before EXIF orientation. An absent or full-frame tag leaves the image uncropped. Full frame removes the user crop; Reset restores it. Malformed rectangles, non-unit DefaultScale and ambiguous geometry are still rejected.
 - White balance defaults to As Shot. Presets and custom temperature (2000 to 50000 K) and tint (-150 to +150) use CIRAWFilter for both DNG and native camera RAW. Presets set absolute Kelvin and zero tint; As Shot restores the decoder's own neutral, including its tint. Camera gains, explicit demosaic modes, Sigma profiles, sensor monochrome, RAW denoise and fill light remain unsupported on Apple RAW. Ordinary ImageIO photos do not have RAW white balance.
-- JPEG and 16-bit TIFF export reopen a full-resolution decode for supported files within the 24 MP limit. Larger-image full-resolution export is disabled. The editor can instead save a clearly labeled sRGB preview JPEG (at most 1536 pixels on its long edge). The engine rejects full-resolution proxy exports, so an enlarged preview can never become a full-resolution export. DNG conversion export and desktop sidecar exchange remain unavailable for DNG inputs.
+- JPEG and 16-bit TIFF use a full decode of the original, even when resizing the export. If memory is insufficient, the export fails without substituting a proxy. For any reduced editing source the editor also offers a separate sRGB preview JPEG (at most 1536 pixels on its long edge). DNG conversion export and desktop sidecar exchange remain unavailable for DNG inputs.
 
 Geometry is read from the actual RAW IFD with a bounded TIFF parser. For
 DefaultUserCrop it accepts both unsigned rational coordinates and the four
@@ -28,8 +29,10 @@ Decode forces orientation up, applies file BaselineExposure once, and retains
 original EXIF orientation for the Rust renderer. RGBA32f uses extended linear sRGB;
 finite negative values and values above one are retained. Reduced output can have
 non-unit coverage alpha from resampling: finite positive alpha is unpremultiplied,
-then set to one, with finite RGB checked again. Full-size output still requires
-opaque alpha. The borrowed C buffer is
+then set to one, with finite RGB checked again. If the decoder rounded a reduced
+extent up past the last covered pixel, only a fully transparent black padding
+row or column at that edge can be removed. Missing interior data is rejected.
+Full-size output still requires opaque alpha. The borrowed C buffer is
 validated and copied into owned RGB. Cancellation and source hashes are checked
 around the blocking Apple decode and bridge. An in-progress Apple decode cannot
 be interrupted inside the framework call.
@@ -45,11 +48,27 @@ fresh RAW pixels. The Rust renderer does not apply white balance to those pixels
 a second time. Preview dimensions are not stored in recipes.
 No desktop LibRaw color or white-balance parity is claimed.
 
-Preview memory estimates cover the output and bridge buffers. Apple can allocate
-additional internal decoding memory, so the pixel cap is not a guarantee that every
-100 MP file will open on every device. Export releases the preview before full
-decode, verifies source hash, decoder identity and original dimensions, and releases
-the full session on success or failure. The next edit reopens a preview.
+Zoom uses normalized coordinates in the *edited* output, after orientation, crop
+and rotation. Pans and pinches move the base immediately; after the gesture
+settles, Rust renders the visible rectangle (at most a 4096-pixel requested
+edge, plus pixel snapping). Apple decoding increases only as needed, up to the
+native dimensions and the current memory budget. The canvas keeps at most one
+sharper tile while panning over the same edit. Changing edits or returning to
+fit discards it; zoom never writes to the recipe or changes the histogram.
+
+Full export releases the preview before decoding and verifies source hash,
+decoder identity and original dimensions. The full session is released on
+success or failure. The decode budget reserves 128 MiB plus 16 bytes per stored
+pixel and 48 per output pixel. For an uncropped 100 MP file that requires about
+6.1 GiB of **available process memory**, not installed RAM. Render and encode
+also check remaining headroom. Core Image's internal allocations vary by
+camera and device; 100 MP is a supported size, not a memory guarantee.
+
+To exercise exact 100 MP JPEG and TIFF exports in the simulator, set
+`TEST_RUNNER_X3FUSE_TEST_100MP=1` when running `ImageSourceTests`. The test
+checks native pixels against a rotated detail pattern, not just file dimensions.
+The large DNG UI smoke can also use an imported RAW by setting
+`X3F_LARGE_DNG_UI_FIXTURE` to its filename in the UI test runner.
 
 ## Checking crop and white balance
 

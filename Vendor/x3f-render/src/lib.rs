@@ -230,21 +230,41 @@ impl RenderedImage {
         Ok(bytes)
     }
     pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, RenderError> {
+        let mut bytes = Vec::new();
+        self.encode_jpeg(&mut bytes, quality)?;
+        Ok(bytes)
+    }
+
+    pub fn write_jpeg(&self, path: impl AsRef<Path>, quality: u8) -> Result<(), RenderError> {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::new(std::fs::File::create(path)?);
+        self.encode_jpeg(&mut writer, quality)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn encode_jpeg(&self, output: impl std::io::Write, quality: u8) -> Result<(), RenderError> {
         if !(1..=100).contains(&quality) {
             return Err(RenderError::Invalid("JPEG quality must be 1..100".into()));
         }
-        let mut bytes = Vec::new();
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality);
+        if !(1..=65535).contains(&self.width) || !(1..=65535).contains(&self.height) {
+            return Err(RenderError::Invalid("JPEG dimensions must be 1..65535".into()));
+        }
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(output, quality);
         encoder
             .set_icc_profile(self.color_profile.icc())
             .map_err(image::ImageError::Unsupported)?;
-        encoder.encode(
-            &self.rgb8(),
-            self.width,
-            self.height,
-            image::ExtendedColorType::Rgb8,
-        )?;
-        Ok(bytes)
+        match &self.data {
+            Pixels::Rgb16(data) => {
+                let pixels = image::ImageBuffer::from_raw(self.width, self.height, data.as_slice())
+                    .ok_or_else(|| RenderError::Invalid("Invalid JPEG input".into()))?;
+                encoder.encode_image(&QuantizedRgb(pixels))?;
+            }
+            Pixels::Rgba8(_) => encoder.encode(
+                &self.rgb8(), self.width, self.height, image::ExtendedColorType::Rgb8,
+            )?,
+        }
+        Ok(())
     }
     pub fn write_tiff(
         &self,
@@ -266,6 +286,17 @@ impl RenderedImage {
         Ok(())
     }
 }
+// The JPEG encoder reads 8x8 blocks. Quantize the existing RGB16 render
+// as it reads instead of allocating another 300 MB of RGB8 for a 100 MP export.
+struct QuantizedRgb<'a>(image::ImageBuffer<image::Rgb<u16>, &'a [u16]>);
+impl image::GenericImageView for QuantizedRgb<'_> {
+    type Pixel = image::Rgb<u8>;
+    fn dimensions(&self) -> (u32, u32) { self.0.dimensions() }
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        image::Rgb(self.0.get_pixel(x, y).0.map(quantize8))
+    }
+}
+
 /// 16-bit to 8-bit, rounding to nearest. The `pack` shader entry does the same.
 fn quantize8(v: u16) -> u8 {
     ((v as u32 + 128) / 257) as u8
@@ -332,7 +363,7 @@ struct GpuSource {
     fill: Option<[u32; 4]>,
 }
 
-const PARAMETER_SLOTS: usize = 63;
+const PARAMETER_SLOTS: usize = 64;
 type Parameters = [[f32; 4]; PARAMETER_SLOTS];
 const PARAMETER_BYTES: u64 = std::mem::size_of::<Parameters>() as u64;
 /// The film chain plus up to 18 sharpen, texture and clarity dispatches.
@@ -1013,7 +1044,7 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -1136,6 +1167,10 @@ impl Renderer {
             workspace: Mutex::new(None),
         })
     }
+    pub fn validate_source_size(&self, width: u32, height: u32) -> Result<(), RenderError> {
+        source_pages(width, height, &self.device.limits()).map(drop)
+    }
+
     pub fn render(
         &self,
         image: &SceneLinearImage,
@@ -1251,21 +1286,21 @@ impl Renderer {
         image: &SceneLinearImage,
         cancel: &AtomicBool,
     ) -> Result<GpuSource, RenderError> {
-        let limit = self.device.limits().max_texture_dimension_2d;
-        if image.width > limit || image.height > limit {
-            return Err(RenderError::Gpu(format!(
-                "RAW dimensions exceed this GPU's {limit}px texture limit"
-            )));
-        }
+        let pages = source_pages(image.width, image.height, &self.device.limits())?;
+        self.upload_pages(image, pages, cancel)
+    }
+
+    fn upload_pages(
+        &self,
+        image: &SceneLinearImage,
+        pages: wgpu::Extent3d,
+        cancel: &AtomicBool,
+    ) -> Result<GpuSource, RenderError> {
         // Keep signed channels and HDR exactly; filtering is explicit in the shader
         // so this path does not require optional float32 texture filtering.
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Prepared scene-linear RAW"),
-            size: wgpu::Extent3d {
-                width: image.width,
-                height: image.height,
-                depth_or_array_layers: 1,
-            },
+            size: pages,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1273,40 +1308,62 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        // Chunk packing avoids another full-frame CPU copy and checks cancellation.
-        for (chunk, rows) in image.data.chunks(image.width as usize * 3 * 64).enumerate() {
-            if let Err(error) = cancelled(cancel) {
-                // Flush queued uploads so cancelled photos cannot accumulate staging memory.
-                self.queue.submit([]);
-                return Err(error);
-            }
-            let rgba: Vec<[f32; 4]> = rows.as_chunks::<3>().0.iter().map(texel).collect();
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: chunk as u32 * 64,
-                        z: 0,
+        // write_texture keeps staging until submission finishes. Bound both packing and
+        // in-flight uploads rather than staging a second full-resolution texture.
+        const BATCH: usize = 32 * 1024 * 1024;
+        let row_pitch = (pages.width as usize * 16).next_multiple_of(256);
+        let rows_per_chunk = (BATCH / row_pitch).clamp(1, 64);
+        let cols = image.width.div_ceil(pages.width);
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(pages.width as usize * rows_per_chunk)
+            .map_err(|_| RenderError::Invalid("Cannot allocate texture upload strip".into()))?;
+        let mut pending = 0;
+        for layer in 0..pages.depth_or_array_layers {
+            let left = layer % cols * pages.width;
+            let top = layer / cols * pages.height;
+            let width = pages.width.min(image.width - left);
+            let height = pages.height.min(image.height - top);
+            for y in (0..height).step_by(rows_per_chunk) {
+                if let Err(error) = cancelled(cancel) {
+                    self.queue.submit([]);
+                    return Err(error);
+                }
+                let rows = (height - y).min(rows_per_chunk as u32);
+                let bytes = rows as usize * row_pitch;
+                if pending + bytes > BATCH {
+                    self.queue.submit([]);
+                    self.wait_for_queue(cancel)?;
+                    pending = 0;
+                }
+                rgba.clear();
+                for row in 0..rows {
+                    let i = ((top + y + row) as usize * image.width as usize + left as usize) * 3;
+                    let rgb = &image.data[i..i + width as usize * 3];
+                    rgba.extend(rgb.as_chunks::<3>().0.iter().map(texel));
+                }
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y, z: layer },
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice(&rgba),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(image.width * 16),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: image.width,
-                    height: rgba.len() as u32 / image.width,
-                    depth_or_array_layers: 1,
-                },
-            );
+                    bytemuck::cast_slice(&rgba),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 16),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
+                );
+                pending += bytes;
+            }
         }
         self.queue.submit([]);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         // The sample pass reads the map only with Fill Light set.
         let bind = self.source_bind(&view, &[[0.; 2]]);
         Ok(GpuSource {
@@ -1668,7 +1725,14 @@ impl Renderer {
         let mut data = if options.rgba8 {
             Pixels::Rgba8(Vec::new())
         } else {
-            Pixels::Rgb16(vec![0u16; width as usize * height as usize * 3])
+            let samples = (width as usize).checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(3))
+                .ok_or_else(|| RenderError::Invalid("Output size overflow".into()))?;
+            let mut rgb = Vec::new();
+            rgb.try_reserve_exact(samples)
+                .map_err(|_| RenderError::Invalid("Cannot allocate full-resolution output".into()))?;
+            rgb.resize(samples, 0u16);
+            Pixels::Rgb16(rgb)
         };
         // The boost peak covers the whole source, so it is found before any tile.
         // Later queue writes apply after this submit, so tiles may reuse slot 0.
@@ -1685,11 +1749,7 @@ impl Renderer {
                 // Wait after every second tile, so a cancel stops a large
                 // region within about two tiles of GPU work.
                 if index % 2 == 1 && index + 1 < plan.tiles.len() {
-                    let (tx, rx) = mpsc::channel();
-                    self.queue.on_submitted_work_done(move || {
-                        let _ = tx.send(Ok(()));
-                    });
-                    self.wait(rx, cancel)?;
+                    self.wait_for_queue(cancel)?;
                 }
                 continue;
             };
@@ -1765,6 +1825,9 @@ impl Renderer {
         look: Look<'_>,
     ) -> Result<Parameters, RenderError> {
         let mut p: Parameters = [[0.; 4]; PARAMETER_SLOTS];
+        // WGSL loads this last uniform slot as integers, including very skinny images.
+        p[63][0] = f32::from_bits(image.width);
+        p[63][1] = f32::from_bits(image.height);
         p[62][2] = f32::from(!look.sigma_tone);
         // A B&W film already makes a neutral image; the sensor-layer mix is
         // only for colour film or no film. Both neutralize the output.
@@ -2128,7 +2191,7 @@ impl Renderer {
             compute.set_pipeline(&self.pipelines["meter"]);
             compute.set_bind_group(0, bind, &[0]);
             compute.set_bind_group(1, &source.bind, &[]);
-            compute.dispatch_workgroups(size.width.div_ceil(16), size.height.div_ceil(8), 1);
+            compute.dispatch_workgroups(size.width.div_ceil(16), size.height.div_ceil(8), size.depth_or_array_layers);
         }
         self.queue.submit(Some(encoder.finish()));
     }
@@ -2220,6 +2283,14 @@ impl Renderer {
         readback.unmap();
         result
     }
+    fn wait_for_queue(&self, cancel: &AtomicBool) -> Result<(), RenderError> {
+        let (tx, rx) = mpsc::channel();
+        self.queue.on_submitted_work_done(move || {
+            let _ = tx.send(Ok(()));
+        });
+        self.wait(rx, cancel)
+    }
+
     /// Polls the device until `done` reports, the GPU fails or `cancel` is set.
     fn wait(
         &self,
@@ -2256,6 +2327,21 @@ impl Renderer {
         }
         cancelled(cancel)
     }
+}
+
+// Balance pages so only the last row/column can need one texel of padding per page.
+// The meter dispatches one workgroup grid per layer; respect its XYZ limits too.
+fn source_pages(width: u32, height: u32, limits: &wgpu::Limits) -> Result<wgpu::Extent3d, RenderError> {
+    if width == 0 || height == 0 {
+        return Err(RenderError::Invalid("Source dimensions must be positive".into()));
+    }
+    let groups = limits.max_compute_workgroups_per_dimension;
+    let edge = limits.max_texture_dimension_2d;
+    let cols = width.div_ceil(edge.min(groups.saturating_mul(16)));
+    let rows = height.div_ceil(edge.min(groups.saturating_mul(8)));
+    let layers = cols.checked_mul(rows).filter(|&n| n <= limits.max_texture_array_layers.min(groups))
+        .ok_or_else(|| RenderError::Gpu(format!("{width}x{height} exceeds this GPU's source texture array capacity")))?;
+    Ok(wgpu::Extent3d {width: width.div_ceil(cols), height: height.div_ceil(rows), depth_or_array_layers: layers})
 }
 
 /// One source texture texel: scene-linear RGB with alpha 1.

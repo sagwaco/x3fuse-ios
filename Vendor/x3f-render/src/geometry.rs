@@ -109,10 +109,17 @@ impl Geometry {
             .map_or(source_scale, |m| (m as f32 / region_long).min(source_scale));
         let fw = (nw * factor).round().max(1.) as u32;
         let fh = (nh * factor).round().max(1.) as u32;
-        let x = (region.x * fw as f32).floor() as u32;
-        let y = (region.y * fh as f32).floor() as u32;
-        let width = (((region.x + region.width) * fw as f32).ceil() as u32).min(fw) - x;
-        let height = (((region.y + region.height) * fh as f32).ceil() as u32).min(fh) - y;
+        let span = |origin: f32, length: f32, extent: u32| {
+            let start = ((origin * extent as f32).floor() as u32).min(extent - 1);
+            // Even a subpixel request at a grid boundary touches at least one pixel.
+            let end = (((origin + length) * extent as f32).ceil() as u32).clamp(start + 1, extent);
+            (start, end - start)
+        };
+        let (x, width) = span(region.x, region.width, fw);
+        let (y, height) = span(region.y, region.height, fh);
+        if options.max_dimension.is_some_and(|m| width.max(height) > m.saturating_add(2)) {
+            return Err(RenderError::Invalid("Snapped region exceeds preview dimensions".into()));
+        }
         let angle = r.straighten.to_radians();
         let c = angle.cos().abs();
         let s = angle.sin().abs();

@@ -51,6 +51,7 @@ final class AppModel: ObservableObject {
     let library: AssetLibrary
     let worker: any ImageEngine
     private var requests = LatestRequest<(ImportedAsset, EditSettings)>()
+    private var displayedPreviewTicket: UInt64?
     private var pumping = false
     private var active = true
     private var loaded = false
@@ -361,11 +362,42 @@ final class AppModel: ObservableObject {
     }
 
     private func display(_ result: PreviewResult) {
+        displayedPreviewTicket = requests.revision
         frame = result.frame
         settings = result.recipe
         currentEdits?.document.recipe = result.recipe
         asShotTemperature = result.asShotTemperature
         status = "\(result.frame.width) × \(result.frame.height) preview · \(Int(result.renderMilliseconds)) ms render"
+    }
+
+    private func detailRecipe(for frameID: UUID) -> EditSettings? {
+        guard active, !selectionLoading, !isBenchmarking, !isExporting, !isTransferringRecipe, !isImporting,
+              !isApplyingLook, !isCropping, currentEdits != nil, selectedSaveError == nil else { return nil }
+        if let adjustment {
+            guard adjustment.kind != .neutral, adjustment.isCurrent(in: self) else { return nil }
+            if adjustmentRecipe != nil {
+                guard renderedAdjustmentTicket == adjustmentRequests.revision,
+                      let preview = adjustmentPreview, preview.frame.id == frameID else { return nil }
+                return preview.recipe
+            }
+        }
+        guard frame?.id == frameID, displayedPreviewTicket == requests.revision else { return nil }
+        return settings
+    }
+
+    func detailProvider(for frameID: UUID) -> PixelDetailProvider? {
+        guard let recipe = detailRecipe(for: frameID), let asset = selectedAsset, let info = imageInfo else { return nil }
+        let selection = selectionRevision, draft = adjustment?.id
+        return { [weak self] region, maxEdge in
+            guard let self else { return nil }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && selectionRevision == selection && adjustment?.id == draft && detailRecipe(for: frameID) == recipe
+            }
+            guard current() else { return nil }
+            // A tile is display-only. It never becomes the saved recipe, base preview, histogram, or undo state.
+            let detail = try? await worker.renderDetail(asset: asset, settings: recipe, source: info, region: region, maxEdge: maxEdge)
+            return current() ? detail : nil
+        }
     }
 
     var canBeginAdjustment: Bool { canEdit && canStartBatchExport && frame != nil }
@@ -531,7 +563,7 @@ final class AppModel: ObservableObject {
     }
 
     func exportPreviewJPEG() {
-        guard let info = imageInfo, info.isProxy, !info.canExportFullResolution else { return }
+        guard let info = imageInfo, info.isProxy else { return }
         exportResult("preview JPEG") { asset, recipe in
             try await self.worker.exportPreview(asset: asset, settings: recipe, source: info)
         }

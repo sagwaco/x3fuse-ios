@@ -1406,14 +1406,14 @@ fn geometry_obeys_exif_crop_rotation_and_native_regions() {
 #[test]
 fn bundled_spektrafilm_assets_cover_every_stock() {
     let grain_defaults: std::collections::HashMap<String, [f64; 3]> =
-        serde_json::from_str(include_str!("../../../../src/shared/film-grain.json")).unwrap();
+        serde_json::from_str(include_str!("../../../Engine/resources/film-grain.json")).unwrap();
     assert_eq!(grain_defaults.len(), film::profile::FILM_COUNT);
     let stocks: Vec<serde_json::Value> = serde_json::from_str(STOCKS_JSON).unwrap();
     assert_eq!(stocks.len(), film::profile::PROFILE_JSON.len());
     assert_eq!(
-        STOCKS_JSON,
-        include_str!("../../../../src/shared/film-stocks.json"),
-        "The renderer and frontend stock lists must stay identical"
+        sha256(STOCKS_JSON.as_bytes()),
+        "e079b233a5b5a590a72b3677f345624a46d1178790a8b2d0f7c9922cdc64505e",
+        "The native catalog must match the pinned desktop frontend stock list"
     );
     for (index, stock) in stocks.iter().enumerate() {
         let profile = film::profile::load(index).unwrap();
@@ -1819,7 +1819,7 @@ fn spektrafilm_license_ships_unmodified() {
     for (shader, expected) in [
         (
             include_bytes!("render.wgsl").as_slice(),
-            "49acfeb036a8d57636684b258414ad28db0939da89372c53a2bb0695c0bba261",
+            "e67c902960812ef9e5776d78cbe761f4d2c584aa0dceec4b6a5bbf9f507c1fa1",
         ),
         (
             include_bytes!("gamut.wgsl").as_slice(),
@@ -1834,6 +1834,110 @@ fn spektrafilm_license_ships_unmodified() {
             sha256(shader),
             expected,
             "Shader changed: update provenance and renderer version"
+        );
+    }
+}
+
+#[test]
+fn source_page_admission_balances_layers_and_checks_device_limits() {
+    let limits = wgpu::Limits {
+        max_texture_dimension_2d: 8192,
+        max_texture_array_layers: 256,
+        ..Default::default()
+    };
+    for (w, h, pw, ph, layers) in [
+        (12500, 8000, 6250, 8000, 2),
+        (8000, 12500, 8000, 6250, 2),
+        (10000, 10000, 5000, 5000, 4),
+        (16387, 32, 5463, 32, 3),
+        (1, 2097152, 1, 8192, 256),
+    ] {
+        let e = source_pages(w, h, &limits).unwrap();
+        assert_eq!(
+            (e.width, e.height, e.depth_or_array_layers),
+            (pw, ph, layers)
+        );
+    }
+    for (w, h) in [(0, 4), (1, 2097153), (u32::MAX, u32::MAX)] {
+        assert!(source_pages(w, h, &limits).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires hardware GPU"]
+fn paged_source_seams_match_single_layer_with_meter_fill_and_geometry() {
+    let renderer = Renderer::new().unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut source = image(97, 67);
+    source.orientation = 8;
+    for (at, p) in source.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let (x, y) = (at % 97, at / 97);
+        *p = if x == 94 && y == 63 {
+            [20.; 3]
+        } else {
+            [
+                0.12 + ((x + 3 * y) % 17) as f32 * 0.11,
+                0.12 + ((x ^ y) % 9) as f32 * 0.17,
+                0.1 + ((x + 2 * y) % 11) as f32 * 0.12,
+            ]
+        };
+    }
+    let forced = wgpu::Limits {
+        max_texture_dimension_2d: 15,
+        ..renderer.device.limits()
+    };
+    let pages = source_pages(source.width, source.height, &forced).unwrap();
+    assert_eq!(pages.depth_or_array_layers, 35);
+    let mut single = renderer.upload(&source, &cancel).unwrap();
+    let mut paged = renderer.upload_pages(&source, pages, &cancel).unwrap();
+    let recipe = EditRecipe {
+        fill_light: 0.7,
+        rotation: 1,
+        straighten: 8.,
+        pitch: -3.,
+        crop: Some(Crop {
+            x: 0.06,
+            y: 0.1,
+            width: 0.84,
+            height: 0.78,
+        }),
+        film: Some(FilmSettings {
+            grain: true,
+            halation: true,
+            halation_params: Some(HalationParams {
+                boost_ev: 4.,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for options in [
+        RenderOptions::default(),
+        RenderOptions {
+            rgba8: true,
+            max_dimension: Some(29),
+            logical_dimensions: Some((193, 135)),
+            region: Some(Crop {
+                x: 0.19,
+                y: 0.24,
+                width: 0.64,
+                height: 0.49,
+            }),
+            ..Default::default()
+        },
+    ] {
+        let render = |gpu: &mut GpuSource| {
+            renderer
+                .render_source(&source, gpu, &recipe, options, &cancel, None, Look::plain())
+                .unwrap()
+        };
+        let reference = render(&mut single);
+        let actual = render(&mut paged);
+        assert_eq!(actual.region, reference.region);
+        assert_eq!(
+            actual.data, reference.data,
+            "Array addressing must not change pixels or the full-source meter"
         );
     }
 }

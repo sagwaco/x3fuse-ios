@@ -70,10 +70,14 @@ reset privacy permissions, or format a card for this check.
    should appear under **On My iPhone/iPad → X3Fuse → Exports**. Using only an
    expendable test import, confirm **Remove Imported Copy** leaves files on the
    source volume, the Photos original and already exported files untouched.
-6. Edit a large camera original. If full export is blocked, check that **Preview
-   JPEG** clearly reports reduced output, not the original dimensions. Only try
-   an X3I merge if the app reports enough headroom. Foregrounding, memory
-   pressure and low storage depend on your particular device.
+6. Pinch into fine detail on a large RAW, pause, then pan to the opposite
+   corner. Compare the sharpened detail against the same area of an export,
+   including after crop, rotation and white balance changes. Double-tap to fit.
+   Export a >24 MP original at full size as JPEG and 16-bit TIFF. Check output
+   dimensions against the *edited* frame. On a low-memory device check that a
+   refused export leaves no partial file, retains edits, and still offers the
+   separate small **Preview JPEG**. Only try an X3I merge if the app reports enough
+   headroom. Foregrounding, memory pressure and low storage depend on your device.
 
 Physical signing, USB power/format support, device-specific Apple RAW support,
 iCloud authentication, available RAM and thermal behavior are separate from a

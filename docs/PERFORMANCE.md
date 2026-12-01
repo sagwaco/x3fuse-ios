@@ -17,6 +17,24 @@ Use Instruments Hangs, Time Profiler, and Metal System Trace for UI and GPU timi
 The automated benchmark measures processing time. It does not measure human taps,
 frame presentation latency, or sustained thermal behavior.
 
+## Zoom detail and full export (simulator)
+
+On an iOS 18.6 simulator on an M1 Max, a Release worker opened the rotated
+40.9 MP Leica M10-R DNG. A first native-detail request for the center eighth
+of the image took 2.46 s; rendering the same 650×984 region again took 4.6 ms.
+For five alternating exposure edits, median time to a 1016×1536 base frame
+was 6.2 ms with the fit source and 7.4 ms with the native source already warm.
+Cancelling detail within 22 ms of starting it let the next exposure render
+reuse the fit source in 7–10 ms. An edit queued behind an uninterrupted cold
+decode still waited 2.47 s. These are worker times, not gesture-to-display
+latency; an Apple decode already inside Core Image cannot be interrupted.
+
+The iOS 18.6 phone and tablet simulators exported the Leica at 5200×7864 and
+a synthetic 100 MP DNG at 12500×8000, respectively, to JPEG and 16-bit TIFF.
+The iOS 26 simulator also checked rotated native-resolution export pixels
+against a test pattern. These are correctness checks, not physical-device
+memory or speed measurements. See [device checks](DEVICE_CHECK.md).
+
 ## Fixture matrix
 
 Start with one Merrill and one Quattro X3F. Add rotated photos, SD9 without an
@@ -309,14 +327,17 @@ Validation:
 
 The initial simulator UI attempt rejected decoding because simulator
 `os_proc_available_memory()` returned zero. The simulator now uses host physical
-memory for its estimate; device memory checks and the 24 MP cap remain unchanged.
+memory for its estimate; Stage 7 retained the device memory checks and its 24 MP cap.
 The physical runtime also lacked the SDK's despeckle capability selector, so optional
 Apple adjustment capabilities are checked before calling their getters/setters.
 
 
-## Stage 8 preview-based DNG editing
+## Stage 8 preview-based DNG editing (historical)
 
-DNG editing now decodes a preview with a maximum edge of 3072 pixels. Stored and
+The 24 MP export cap in the following measurements applied to that build.
+For current export and zoom behavior see [Apple RAW](APPLE_RAW.md).
+
+Stage 8 decoded a preview with a maximum edge of 3072 pixels. Stored and
 active RAW geometry is bounded to 100 MP. Normalized edits retain the logical
 original dimensions for crop, grain, and effect scale. Full-resolution JPEG/TIFF
 export reopens the original only when both stored and logical dimensions fit the
@@ -382,5 +403,5 @@ Validation:
   editing/JPEG export/persistence and real Leica preview editing/export limits/
   non-default edit persistence after background/termination/relaunch.
 - Device and simulator frameworks rebuilt successfully; final signed app build
-  and independent review completed. Full-resolution export above 24 MP remains
-  deferred, and no memory-pressure fix is claimed.
+  and independent review completed. Stage 8 did not support full-resolution
+  export above 24 MP or claim a memory-pressure fix.
