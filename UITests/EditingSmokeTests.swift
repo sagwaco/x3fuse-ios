@@ -168,6 +168,15 @@ final class EditingSmokeTests: XCTestCase {
 
 @MainActor
 extension XCUIApplication {
+    func openExportMenu() {
+        let actions = buttons["Export and recipes"]
+        let more = navigationBars.buttons["More"]
+        if !actions.exists, more.waitForExistence(timeout: 10), !actions.exists { more.tap() }
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"), object: actions)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 60), .completed, debugDescription)
+        actions.tap()
+    }
+
     func revealControl(_ element: XCUIElement, in scroll: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(scroll.waitForExistence(timeout: 10), file: file, line: line)
         let scrollFrame = scroll.frame

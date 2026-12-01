@@ -13,7 +13,7 @@ struct ThumbnailBadges: View {
     }
 
     init(asset: ImportedAsset, editedIDs: Set<UUID>) {
-        self.init(raw: ImageSourceTypes.isRAW(filenameExtension: (asset.sourceName as NSString).pathExtension),
+        self.init(raw: asset.isRAW,
                   edited: editedIDs.contains(asset.id))
     }
 

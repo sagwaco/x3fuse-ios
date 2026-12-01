@@ -7,6 +7,7 @@ struct ImportedAsset: Codable, Identifiable, Hashable {
     let sourceName: String
     let importedAt: Date
     var photoIdentifier: String? = nil
+    var isRAW: Bool { ImageSourceTypes.isRAW(filenameExtension: (sourceName as NSString).pathExtension) }
     var isSigmaRAW: Bool { ImageSourceTypes.isSigma(URL(fileURLWithPath: sourceName)) }
     var isDNG: Bool { URL(fileURLWithPath: sourceName).pathExtension.lowercased() == "dng" }
 

@@ -331,27 +331,60 @@ struct EditorView: View {
             .disabled(!model.canBeginAdjustment).accessibilityFocused($returnFocus, equals: .hsl)
         action("Color grading", symbol: "circle.hexagongrid", id: "grading") { model.beginAdjustment(.grading) }
             .disabled(!model.canBeginAdjustment).accessibilityFocused($returnFocus, equals: .grading)
+        if model.selectedAsset?.isRAW == true, let info = model.imageInfo {
+            if model.settings.fields["rawColor"]?.object == nil { whiteBalanceControls(info) }
+            else { Text("Full spectrum uses layer gains. Turn it off in the RAW tool to use white balance presets.").font(.footnote).foregroundStyle(.secondary) }
+        }
         field("Saturation", key: "saturation")
         field("Vibrance", key: "vibrance")
-        if sigma && model.settings.fields["rawColor"]?.object == nil {
-            Toggle("As-shot white balance", isOn: Binding(get: {
-                model.settings.temperature == nil && !model.settings.hasWhiteBalanceGains && model.settings.tint == 0
-            }, set: { asShot in
-                model.changeSettings {
-                    $0.temperature = asShot ? nil : model.asShotTemperature
-                    $0.tint = 0
-                    $0.fields["whiteBalanceGains"] = .null
+    }
+
+    private static let whiteBalances: [(name: String, kelvin: Double?)] = [
+        ("As Shot", nil), ("Daylight", 5500), ("Cloudy", 6500), ("Shade", 7500), ("Tungsten", 2850), ("Flash", 6000)
+    ]
+
+    @ViewBuilder private func whiteBalanceControls(_ info: ImageInfo) -> some View {
+        let settings = model.settings
+        let preset = Self.whiteBalances.first { !settings.hasWhiteBalanceGains && settings.tint == 0 && settings.temperature == $0.kelvin }
+        let name = preset?.name ?? "Custom"
+        LabeledContent("White balance") {
+            Menu {
+                ForEach(Self.whiteBalances, id: \.name) { item in
+                    Button { setWhiteBalance(item.kelvin, tint: 0) } label: {
+                        if item.name == name { Label(item.name, systemImage: "checkmark") } else { Text(item.name) }
+                    }
                 }
-            }))
-            if model.settings.temperature != nil || model.settings.hasWhiteBalanceGains || model.settings.tint != 0 {
-                control("Temperature", value: Binding(get: { model.settings.temperature ?? model.asShotTemperature }, set: { value in model.changeSettings { $0.temperature = value; $0.fields["whiteBalanceGains"] = .null } }),
-                        range: 500...50000, step: 50, display: "\(Int(model.settings.temperature ?? model.asShotTemperature)) K")
-                control("Tint", value: Binding(get: { model.settings.tint }, set: { value in model.changeSettings { $0.tint = value; $0.temperature = $0.temperature ?? model.asShotTemperature; $0.fields["whiteBalanceGains"] = .null } }),
-                        range: -2000...2000, step: 1, display: String(format: "%+.0f", model.settings.tint))
+            } label: {
+                HStack { Text(name); Image(systemName: "chevron.up.chevron.down").imageScale(.small) }.frame(minHeight: 44)
             }
-        } else if model.selectedAsset?.isDNG == true {
-            Label("Apple RAW · As-shot white balance", systemImage: "thermometer.medium")
-                .font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("editor.asShotOnly")
+            .accessibilityLabel("White balance preset").accessibilityValue(name).accessibilityIdentifier("editor.whiteBalance")
+        }
+        if settings.hasWhiteBalanceGains {
+            Text("This recipe uses channel gains. Choose a preset or As Shot to adjust temperature and tint.")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else {
+            let temperatures: ClosedRange<Double> = sigma ? 500...50000 : AppleRAW.WhiteBalance.temperatureRange
+            let tints: ClosedRange<Double> = sigma ? -2000...2000 : AppleRAW.WhiteBalance.tintRange
+            let temperature = settings.temperature ?? model.asShotTemperature
+            let tint = settings.temperature == nil && settings.tint == 0 ? info.asShotTint : settings.tint
+            if temperatures.contains(temperature), tints.contains(tint) {
+                control("Temperature", value: Binding(get: { temperature }, set: { setWhiteBalance($0, tint: tint) }),
+                        range: temperatures, step: 50, display: "\(Int(temperature.rounded())) K", id: "editor.temperature")
+                control("Tint", value: Binding(get: { tint }, set: { setWhiteBalance(temperature, tint: $0) }),
+                        range: tints, step: 1, display: String(format: "%+.0f", tint), id: "editor.tint")
+            } else {
+                Text("The camera neutral is outside the manual range. Choose a preset to start a custom balance.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func setWhiteBalance(_ temperature: Double?, tint: Double) {
+        guard model.settings.temperature != temperature || model.settings.tint != tint || model.settings.hasWhiteBalanceGains else { return }
+        model.changeSettings {
+            $0.temperature = temperature
+            $0.tint = tint
+            $0.fields["whiteBalanceGains"] = .null
         }
     }
 
@@ -438,9 +471,8 @@ struct EditorView: View {
                     if let info = model.imageInfo {
                         Section("Rendering") {
                             let ext = URL(fileURLWithPath: asset.sourceName).pathExtension.lowercased()
-                            let raw = asset.isDNG || UTType(filenameExtension: ext)?.conforms(to: .rawImage) == true
-                            LabeledContent("Decoder", value: sigma ? "Calibrated Sigma RAW" : raw ? "Apple RAW" : "Apple Image I/O")
-                            if sigma || raw { LabeledContent("As-shot temperature", value: "\(Int(info.asShotTemperature)) K") }
+                            LabeledContent("Decoder", value: sigma ? "Calibrated Sigma RAW" : asset.isRAW ? "Apple RAW" : "Apple Image I/O")
+                            if asset.isRAW { LabeledContent("As-shot temperature", value: "\(Int(info.asShotTemperature)) K") }
                             if ext == "x3i" {
                                 LabeledContent("Exposure source", value: model.settings.fields["x3iSource"] == .string("merge") ? "Merged exposures" : "Middle exposure")
                             }

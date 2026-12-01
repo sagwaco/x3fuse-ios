@@ -10,13 +10,15 @@ copied into a unique asset directory and is never changed.
 - Classic TIFF DNG version 1.0 through 1.7, with one full-resolution CFA or LinearRaw IFD.
 - At most 100 million stored and active pixels for preview editing. Full-resolution export remains limited to 24 million stored and output pixels, with enough available process memory.
 - A valid ActiveArea, or the stored rectangle when ActiveArea is absent. Integer DefaultCrop origin and size must fit inside that area. Missing DefaultCrop is accepted only with zero active origin. The validated default crop defines the original editing frame.
-- DefaultUserCrop must be absent or full-frame. DefaultScale must be absent or [1, 1]. Ambiguous geometry is rejected.
-- As-shot white balance only. Custom temperature, tint, gains, demosaic modes, Sigma camera profiles, sensor monochrome, RAW denoise, and fill light are rejected. Film simulation and ordinary rendered-image adjustments remain available.
+- A valid RAW IFD DefaultUserCrop is the initial **editable** crop. Its normalized top, left, bottom and right refer to the decoded DefaultCrop before EXIF orientation. An absent or full-frame tag leaves the image uncropped. Full frame removes the user crop; Reset restores it. Malformed rectangles, non-unit DefaultScale and ambiguous geometry are still rejected.
+- White balance defaults to As Shot. Presets and custom temperature (2000 to 50000 K) and tint (-150 to +150) use CIRAWFilter for both DNG and native camera RAW. Presets set absolute Kelvin and zero tint; As Shot restores the decoder's own neutral, including its tint. Camera gains, explicit demosaic modes, Sigma profiles, sensor monochrome, RAW denoise and fill light remain unsupported on Apple RAW. Ordinary ImageIO photos do not have RAW white balance.
 - JPEG and 16-bit TIFF export reopen a full-resolution decode for supported files within the 24 MP limit. Larger-image full-resolution export is disabled. The editor can instead save a clearly labeled sRGB preview JPEG (at most 1536 pixels on its long edge). The engine rejects full-resolution proxy exports, so an enlarged preview can never become a full-resolution export. DNG conversion export and desktop sidecar exchange remain unavailable for DNG inputs.
 
-Geometry is read from the actual RAW IFD with a bounded TIFF parser. ImageIO can
-report thumbnail geometry while decoding a different RAW crop. The parser checks
-field types, counts, offsets, duplicate tags, graph cycles, and conflicting RAW images.
+Geometry is read from the actual RAW IFD with a bounded TIFF parser. For
+DefaultUserCrop it accepts both unsigned rational coordinates and the four
+32-bit floats found in some Sigma DNGs. ImageIO can report thumbnail geometry
+while decoding a different RAW crop. The parser checks field types, counts,
+offsets, duplicate tags, graph cycles, and conflicting RAW images.
 Apple native dimensions at scale one must match the proven default crop. Scaled
 output must match the planned dimensions within integer rounding. A supported DNG
 decoder is selected explicitly if Apple initially chooses a camera-native decoder;
@@ -37,7 +39,10 @@ identity, inside the existing native schema 2 envelope. A changed identity rejec
 old edits without overwriting them. An OS update may therefore require a future
 explicit migration before old DNG edits can reopen. Sigma document behavior remains
 separate. Newly accepted implicit-active-area or cropped files add
-`:default-crop-v1` to the identity. Preview dimensions are not stored in recipes.
+`:default-crop-v1` to the identity. A non-full user crop adds `:user-crop-v1`.
+White balance is a recipe setting, not a decoder identity: changing it requests
+fresh RAW pixels. The Rust renderer does not apply white balance to those pixels
+a second time. Preview dimensions are not stored in recipes.
 No desktop LibRaw color or white-balance parity is claimed.
 
 Preview memory estimates cover the output and bridge buffers. Apple can allocate
@@ -45,6 +50,22 @@ additional internal decoding memory, so the pixel cap is not a guarantee that ev
 100 MP file will open on every device. Export releases the preview before full
 decode, verifies source hash, decoder identity and original dimensions, and releases
 the full session on success or failure. The next edit reopens a preview.
+
+## Checking crop and white balance
+
+`ImageSourceTests` generates a small cropped LinearRaw DNG and compares the
+edited preview, JPEG and TIFF with an independent Core Image render. To also
+exercise a native camera file, run with `TEST_RUNNER_X3FUSE_WB_CAMERA_RAW` set
+to its path. An optional `TEST_RUNNER_X3FUSE_WB_DNG` accepts the Adobe SDK's
+200×200 `05_PGTM2_unsigned8.dng` **copy** with DefaultUserCrop set to
+`[0.125, 0.25, 0.875, 0.75]`. Neither fixture is bundled.
+
+The Quattro `DP0Q0010.X3F.dng` has a 5424×3616 editing frame and a non-full
+floating-point user crop. Its camera framing can be applied without discarding
+the surrounding pixels. This does not make every Quattro DNG decodable: in a
+file with a nonzero ActiveArea origin and no explicit DefaultCrop, Apple may
+return a smaller frame. The app rejects that case rather than guessing where
+to place a crop.
 
 ## Stage 7 physical validation (before preview editing)
 
@@ -59,7 +80,8 @@ The real Merrill DNG decoded at 4704×3136 and completed preview rendering, JPEG
 16-bit TIFF, native identity round-trip, mismatched identity rejection, unsupported
 white-balance rejection, and cancellation checks. The source hash was unchanged.
 Peak sampled footprint was 862,946,680 bytes for the full bridge/export harness.
-The tested Quattro DNG has a non-full DefaultUserCrop and is rejected.
+That build rejected the tested Quattro DNG's non-full DefaultUserCrop. This
+historical result predates editable user-crop and manual white-balance support.
 
 Captured evidence: [helper matrix](benchmarks/stage7-apple-helper.jsonl),
 [full bridge/export report](benchmarks/stage7-apple-engine.json). These are measured

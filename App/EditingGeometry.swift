@@ -19,7 +19,8 @@ struct CropRect: Equatable {
     }
 
     var json: JSONValue {
-        let crop = normalized
+        // Camera framing can be smaller than the minimum size of a drag handle.
+        let crop = isValid ? self : normalized
         if crop == .full { return .null }
         return .object(["x": .number(crop.x), "y": .number(crop.y), "width": .number(crop.width), "height": .number(crop.height)])
     }

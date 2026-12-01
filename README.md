@@ -70,6 +70,8 @@ Tap **Crop** in the toolbar for the full-screen workspace. Drag a corner, move
 the selection, choose an aspect ratio, or use **Precise** for numerical control.
 Rotate, straighten and correct perspective in the same draft. **Done** applies
 the whole composition as one undoable edit; **Cancel** leaves it unchanged.
+A supported DNG with a camera user crop opens with that framing. **Full frame**
+reveals the rest of the decoded image; **Reset** restores the camera crop.
 
 In **Film**, browse color or black-and-white stocks. Tapping a stock applies its
 defaults immediately and renders it on the photo. Print or film scan, paper,
@@ -81,6 +83,11 @@ On a Sigma original, open **X3F** or **X3I** for that file's camera color modes,
 X3 Fill Light, neutral white-balance sampler and full-spectrum controls. Choosing
 a camera profile turns off film while preserving unrelated edits. These Sigma
 controls are not offered on DNG or ordinary photos.
+
+For RAW white balance, open **Color**. Choose **As Shot**, **Daylight**, **Cloudy**,
+**Shade**, **Tungsten**, or **Flash**, or adjust **Temperature** and **Tint** directly.
+On DNG and supported camera RAW files, Apple applies the chosen balance during
+RAW decoding for both the preview and rendered exports. The original is unchanged.
 
 Tone curves, HSL, Color grading and Advanced film open in the edit column,
 beside the photo on wide screens and below it on iPhone in portrait. Adjust a
@@ -221,9 +228,8 @@ The native app ports the import, browse/cull, edit, sidecar, convert, and batch
 export workflows. It is not a pixel-for-pixel replacement for every feature of
 the Tauri desktop application. In particular:
 
-- Apple-decoded inputs use as-shot white balance and the system decoder, not
-  desktop LibRaw/demosaic algorithms, Sigma-specific controls, or desktop RAW
-  sidecars. Supported cameras and DNG geometries vary. Apple RAW recipes are tied
+- Apple RAW inputs use system white balance and demosaicing, not desktop
+  LibRaw algorithms, Sigma-specific controls, or desktop RAW sidecars. Supported cameras and DNG geometries vary. Apple RAW recipes are tied
   to a validated decoder/OS identity; when an old recipe cannot be reopened,
   **Edit a New Copy** retains the original asset and saved recipe.
 - The Apple import path supports up to 100 MP with a reduced editing buffer.
@@ -242,9 +248,10 @@ the Tauri desktop application. In particular:
   every sensor pixel. No frame-rate, thermal budget, or iCloud/USB performance
   claim is implied by a simulator run. See [device handoff](docs/DEVICE_CHECK.md).
 
-The DNG smoke suite accepts a small supported full-area fixture (default
+The DNG smoke suite accepts a supported full-export-size fixture (default
 `accepted-linear-o1.dng`, or set the UI test runner's `X3F_DNG_UI_FIXTURE` to
-the imported fixture's basename) and the large Leica `L1003185.DNG`. The Sigma
+the imported fixture's basename), the cropped Quattro `DP0Q0010.X3F.dng` for
+the Full frame/Reset check, and the large Leica `L1003185.DNG`. The Sigma
 suites use `DP2M0643.X3F` and `DP0Q0010.X3F`. These are not bundled.
 
 The source is GPL-3.0-only. Preserve the renderer attribution and bundled notices.

@@ -245,7 +245,7 @@ final class EditingTests: XCTestCase {
         {"crop":{"x":0.1,"y":0.2,"width":0.8,"height":0.7},"rotation":3,
          "straighten":7,"pitch":10,"yaw":-3,"exposure":1.2,"film":null,"seed":1234}
         """))
-        let cameraCrop = CropRect(x: 0, y: 0.05, width: 1, height: 0.9)
+        let cameraCrop = CropRect(x: 0.9995, y: 0.05, width: 0.0005, height: 0.9) // Valid even below the drag minimum.
         var draft = CropDraft(recipe: original)
         var unchanged = original
         draft.apply(to: &unchanged)

@@ -13,11 +13,61 @@ struct Metadata {
     original_width: Option<u32>,
     #[serde(default)]
     original_height: Option<u32>,
+    default_user_crop: Option<[f64; 4]>,
     orientation: u16,
     source_revision: String,
     decoder_identity: String,
     baseline_exposure: f64,
     as_shot_temperature: f32,
+    #[serde(default)]
+    as_shot_tint: f32,
+    prepared_white_balance: Option<WhiteBalance>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhiteBalance {
+    temperature: f32,
+    tint: f32,
+}
+
+pub(super) fn valid_white_balance(temperature: f32, tint: f32) -> bool {
+    (2000.0..=50000.0).contains(&temperature) && (-150.0..=150.0).contains(&tint)
+}
+
+// DNG edges are relative to DefaultCrop in sensor order. The recipe uses the
+// EXIF-oriented, top-left frame; its own rotation is applied after the crop.
+fn user_crop(edges: Option<[f64; 4]>, orientation: u16, kind: Kind) -> Result<Option<Crop>> {
+    let Some([t, l, b, r]) = edges else {
+        return Ok(None);
+    };
+    if kind != Kind::Dng || ![t, l, b, r].iter().all(|v| (0.0..=1.).contains(v)) || t >= b || l >= r
+    {
+        return Err(invalid("Invalid DNG default user crop"));
+    }
+    if [t, l, b, r] == [0., 0., 1., 1.] {
+        return Ok(None);
+    }
+    let (w, h) = (r - l, b - t);
+    let (x, y, width, height) = match orientation {
+        1 => (l, t, w, h),
+        2 => (1. - r, t, w, h),
+        3 => (1. - r, 1. - b, w, h),
+        4 => (l, 1. - b, w, h),
+        5 => (t, l, h, w),
+        6 => (1. - b, l, h, w),
+        7 => (1. - b, 1. - r, h, w),
+        8 => (t, 1. - r, h, w),
+        _ => return Err(invalid("Invalid DNG orientation")),
+    };
+    let crop = Crop {
+        x: x as f32,
+        y: y as f32,
+        width: width as f32,
+        height: height as f32,
+    };
+    crop.validate().map_err(invalid)?;
+    Ok(Some(crop))
 }
 
 pub(crate) fn valid_identity(value: &str) -> bool {
@@ -55,7 +105,7 @@ fn decoder_kind(value: &str) -> Option<Kind> {
 }
 
 // The pixels use RGB coordinates, so the camera matrix is identity. XYZ maps to
-// linear sRGB; [1,1,1] is the already applied as-shot neutral.
+// linear sRGB; [1,1,1] leaves the decoder's applied white balance unchanged.
 fn calibration() -> WhiteBalanceCalibration {
     WhiteBalanceCalibration {
         camera_to_rgb: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
@@ -237,6 +287,10 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
             || !m.baseline_exposure.is_finite()
             || !m.as_shot_temperature.is_finite()
             || m.as_shot_temperature <= 0.
+            || !m.as_shot_tint.is_finite()
+            || m.prepared_white_balance.as_ref().is_some_and(|wb| {
+                kind == Kind::Photo || !valid_white_balance(wb.temperature, wb.tint)
+            })
             || m.source_revision.len() != 64
             || !m
                 .source_revision
@@ -251,6 +305,10 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
             || !(rgba as usize).is_multiple_of(std::mem::align_of::<f32>())
         {
             return Err(invalid("Invalid Apple RAW metadata or RGBA buffer"));
+        }
+        let crop = user_crop(m.default_user_crop, m.orientation, kind)?;
+        if crop.is_some() != m.decoder_identity.ends_with(":user-crop-v1") {
+            return Err(invalid("DNG user crop does not match the decoder identity"));
         }
         if !fs::metadata(path)?.is_file() {
             return Err(invalid("Apple RAW source must be a regular file"));
@@ -301,6 +359,7 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
             ));
         }
         let default = EditRecipe {
+            crop,
             film: None,
             denoise: 0,
             sharpen: 50.,
@@ -322,7 +381,8 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
             prepared_key: scene_key(&default),
             default,
             size,
-            as_shot: (m.as_shot_temperature, 0.),
+            as_shot: (m.as_shot_temperature, m.as_shot_tint),
+            prepared_apple_wb: m.prepared_white_balance.map(|wb| (wb.temperature, wb.tint)),
             prepared: Some(prepared),
             stamp,
             decoder_identity: Some(m.decoder_identity),
@@ -397,6 +457,94 @@ mod tests {
     }
     fn rgba() -> Vec<f32> {
         [0.1, 0.2, 0.4, 1.].repeat(4)
+    }
+
+    #[test]
+    fn dng_user_crop_is_editable_in_oriented_logical_coordinates() {
+        let f = Fixture::new("user-crop");
+        let mut meta = f.metadata();
+        meta["width"] = json!(8);
+        meta["height"] = json!(16);
+        meta["defaultUserCrop"] = json!([0.125, 0.25, 0.625, 0.5]);
+        meta["decoderIdentity"] = json!("apple-raw-v1:test:8.dng:user-crop-v1");
+        let pixels = [0.1, 0.2, 0.4, 1.].repeat(8 * 16);
+        for (index, (x, y)) in [
+            (0.25, 0.125),
+            (0.5, 0.125),
+            (0.5, 0.375),
+            (0.25, 0.375),
+            (0.125, 0.25),
+            (0.375, 0.25),
+            (0.375, 0.5),
+            (0.125, 0.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            meta["orientation"] = json!(index + 1);
+            let mut session = f.open(&pixels, meta.clone()).unwrap();
+            let (width, height) = if index < 4 { (0.25, 0.5) } else { (0.5, 0.25) };
+            assert_eq!(
+                session.default.crop,
+                Some(Crop {
+                    x,
+                    y,
+                    width,
+                    height
+                })
+            );
+            let full = if index < 4 { (8, 16) } else { (16, 8) };
+            let cropped = if index < 4 { (2, 8) } else { (8, 2) };
+            assert_eq!(session.size, full);
+            let mut recipe = session.default.clone();
+            for (crop, rotation, expected) in [
+                (recipe.crop, 0, cropped),
+                (recipe.crop, 1, (cropped.1, cropped.0)),
+                (None, 0, full),
+            ] {
+                recipe.crop = crop;
+                recipe.rotation = rotation;
+                let (_, w, h) = session
+                    .render(&edits::canonical(&recipe), 32, &AtomicBool::new(false))
+                    .unwrap();
+                assert_eq!((w, h), expected);
+                assert_eq!(session.edited(&recipe), crop.is_none() || rotation != 0);
+            }
+            let mut proxy = meta.clone();
+            proxy["width"] = json!(4);
+            proxy["height"] = json!(8);
+            proxy["originalWidth"] = json!(8);
+            proxy["originalHeight"] = json!(16);
+            let proxy = f.open(&pixels[..4 * 8 * 4], proxy).unwrap();
+            assert_eq!(proxy.size, full);
+            assert_eq!(proxy.default, session.default);
+        }
+    }
+
+    #[test]
+    fn dng_user_crop_rejects_invalid_edges_and_preserves_uncropped_defaults() {
+        let f = Fixture::new("user-crop-bounds");
+        let mut m = f.metadata();
+        let old = f.open(&rgba(), m.clone()).unwrap();
+        m["defaultUserCrop"] = json!([0., 0., 1., 1.]);
+        let full = f.open(&rgba(), m.clone()).unwrap();
+        assert!(full.default.crop.is_none());
+        assert_eq!(full.default, old.default);
+        assert_eq!(full.decoder_identity, old.decoder_identity);
+        m["decoderIdentity"] = json!("apple-raw-v1:test:8.dng:user-crop-v1");
+        for edges in [
+            json!([0., 0., 1., 1.]),
+            json!([0., 0., 1.]),
+            json!([0., 1., 1., 0.]),
+            json!([0.2, 0., 0.2, 1.]),
+            json!([0., -0.1, 1., 1.]),
+            json!([0., 0., 1.1, 1.]),
+        ] {
+            m["defaultUserCrop"] = edges;
+            assert_eq!(f.open(&rgba(), m.clone()).err(), Some(X3F_ERR_INVALID));
+        }
+        assert!(user_crop(Some([0., 0., 0.25, 1.]), 1, Kind::CameraRaw).is_err());
+        assert!(user_crop(Some([0., 0., 0.25, 1.]), 1, Kind::Photo).is_err());
     }
 
     #[test]
@@ -600,7 +748,17 @@ mod tests {
             let mut m = f.metadata();
             assert!(f.open(&rgba(), m.clone()).is_err());
             m["decoderIdentity"] = json!(identity);
-            let s = f.open(&rgba(), m).unwrap();
+            let mut prepared = m.clone();
+            prepared["preparedWhiteBalance"] = json!({"temperature":4800., "tint":-8.});
+            assert_eq!(f.open(&rgba(), prepared).is_ok(), kind == "cameraRaw");
+            let mut s = f.open(&rgba(), m).unwrap();
+            let custom = edits::canonical(&EditRecipe {
+                temperature: Some(4800.),
+                tint: -8.,
+                ..s.default.clone()
+            });
+            assert_eq!(s.recipe(&custom).is_ok(), kind == "cameraRaw");
+            assert!(s.render(&custom, 2, &AtomicBool::new(false)).is_err());
             let info: Value = serde_json::from_str(&s.info().unwrap()).unwrap();
             assert_eq!(info["kind"], kind);
             assert!(info["asShotGains"].is_null());
@@ -643,6 +801,15 @@ mod tests {
             ("sourceRevision", json!("bad")),
             ("decoderIdentity", json!("apple-raw-v1:")),
             ("extra", json!(1)),
+            (
+                "preparedWhiteBalance",
+                json!({"temperature":1999.,"tint":0.}),
+            ),
+            (
+                "preparedWhiteBalance",
+                json!({"temperature":5500.,"tint":151.}),
+            ),
+            ("preparedWhiteBalance", json!({"temperature":5500.})),
         ] {
             let mut bad = m.clone();
             bad[key] = value;
@@ -727,7 +894,7 @@ mod tests {
         assert_eq!(info["cameraProfiles"], json!([]));
         let base = serde_json::to_value(&s.default).unwrap();
         let mut changes = vec![
-            ("temperature", json!(6500)),
+            ("temperature", json!(1500)),
             ("tint", json!(1)),
             ("whiteBalanceGains", json!([1, 1, 1])),
             ("cameraProfile", json!("Standard")),
@@ -803,6 +970,70 @@ mod tests {
             X3F_ERR_CONFLICT
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn prepared_white_balance_must_match_pixels_not_document_validation() {
+        let f = Fixture::new("wb");
+        let mut m = f.metadata();
+        m["asShotTint"] = json!(7.25);
+        let mut as_shot = f.open(&rgba(), m.clone()).unwrap();
+        m["preparedWhiteBalance"] = json!({"temperature":4300.5,"tint":-17.5});
+        let mut adjusted = f.open(&rgba(), m).unwrap();
+        let info: Value = serde_json::from_str(&adjusted.info().unwrap()).unwrap();
+        assert_eq!(info["asShotTemperature"], 6500.);
+        assert_eq!(info["asShotTint"], 7.25);
+        assert_eq!(as_shot.default, adjusted.default);
+        let mut custom = adjusted.default.clone();
+        custom.temperature = Some(4300.5);
+        custom.tint = -17.5;
+        let mut doc = edits::new_document(&as_shot.revision, custom.clone(), 1, 0).unwrap();
+        doc.version = 3;
+        doc.decoder_identity = as_shot.decoder_identity.clone();
+        assert_eq!(as_shot.document(&doc.to_json()).unwrap().0.recipe, custom);
+
+        let cancel = AtomicBool::new(false);
+        let original = edits::canonical(&as_shot.default);
+        let manual = edits::canonical(&custom);
+        let reference = as_shot.render(&original, 2, &cancel).unwrap();
+        // The bridge supplied the same linear RGB. A second WB matrix would change it.
+        assert_eq!(adjusted.render(&manual, 2, &cancel).unwrap(), reference);
+        let camera_pair = EditRecipe {
+            temperature: Some(6500.),
+            tint: 7.25,
+            ..as_shot.default.clone()
+        };
+        assert_eq!(
+            as_shot
+                .render(&edits::canonical(&camera_pair), 2, &cancel)
+                .unwrap(),
+            reference
+        );
+        for (s, wrong) in [(&mut as_shot, &manual), (&mut adjusted, &original)] {
+            assert!(s.render(wrong, 2, &cancel).is_err());
+            let target = f.0.with_extension("out");
+            assert!(s.export_jpeg(wrong, &target, 90, false, &cancel).is_err());
+            assert!(s
+                .export_tiff(wrong, &target, Default::default(), false, false, &cancel)
+                .is_err());
+            assert!(!target.exists());
+        }
+        let mut session = X3fSession(Mutex::new(as_shot));
+        let target = f.0.with_extension("configured.jpg");
+        // The configurable export used by batch and quick export must reject stale pixels too.
+        let status = unsafe {
+            rendered_output::x3f_session_export_rendered(
+                &mut session,
+                CString::new(manual).unwrap().as_ptr(),
+                CString::new(target.to_str().unwrap()).unwrap().as_ptr(),
+                c"{\"format\":\"jpeg\",\"jpegQuality\":90,\"compress\":true,\"colorProfile\":\"srgb\"}".as_ptr(),
+                false,
+                ptr::null(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, X3F_ERR_INVALID);
+        assert!(!target.exists());
     }
 
     #[test]

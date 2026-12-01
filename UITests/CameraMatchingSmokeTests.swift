@@ -5,6 +5,29 @@ final class CameraMatchingSmokeTests: XCTestCase {
     func testQuattroCameraMatchingAndPersistence() { checkCameraMatching("DP0Q0010.X3F") }
     func testMerrillCameraMatchingAndPersistence() { checkCameraMatching("DP2M0643.X3F") }
 
+    func testSigmaWhiteBalancePresetAndUndo() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchStudioAsset("DP0Q0010.X3F", tool: "color")
+        let preset = app.buttons["editor.whiteBalance"], inspector = app.scrollViews["editor.inspector"]
+        waitUntilEnabled(preset)
+        app.revealControl(preset, in: inspector)
+        let original = try XCTUnwrap(preset.value as? String)
+        let useShade = original != "Shade"
+        preset.tap()
+        app.buttons[useShade ? "Shade" : "Daylight"].tap()
+        app.waitForSavedRender()
+        let temperature = app.sliders["editor.temperature"]
+        app.revealControl(temperature, in: inspector)
+        XCTAssertEqual(temperature.value as? String, useShade ? "7500 K" : "5500 K")
+        let undo = app.buttons["editor.undo"]
+        waitUntilEnabled(undo)
+        undo.tap()
+        app.revealControl(preset, in: inspector)
+        XCTAssertEqual(preset.value as? String, original)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+    }
+
     func testNeutralSampleUsesCanvasAndCancelLeavesEditsAlone() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

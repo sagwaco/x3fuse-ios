@@ -72,7 +72,7 @@ final class AppleRAWTests: XCTestCase {
         invalid.removeValue(forKey: kCGImagePropertyDNGDefaultCropSize as String)
         XCTAssertThrowsError(try AppleRAW.dimensions(dng: invalid, extent: extent, availableMemory: .max))
         for (key, value) in [
-            (kCGImagePropertyDNGDefaultUserCrop as String, [0.1, 0, 1, 1]),
+            (kCGImagePropertyDNGDefaultUserCrop as String, [0.1, 0, 0.1, 1]),
             (kCGImagePropertyDNGDefaultScale as String, [2, 1]),
             (kCGImagePropertyDNGDefaultCropOrigin as String, [1, 0]),
             (kCGImagePropertyDNGActiveArea as String, [0, 0, 640.5, 720])
@@ -148,15 +148,21 @@ final class AppleRAWTests: XCTestCase {
     func testRAWIFDGeometryCannotBeHiddenByThumbnailTags() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        for (cropped, userCrop) in [(false, false), (true, false), (false, true)] {
-            try tiffFixture(rawCrop: cropped, rawUserCrop: userCrop).write(to: url)
-            let source = try AppleRAW.sourceGeometry(url, checkCancellation: {})
-            let extent = CGRect(x: 0, y: 0, width: cropped ? 480 : 960, height: cropped ? 400 : 800)
-            if userCrop {
-                XCTAssertThrowsError(try AppleRAW.dimensions(dng: source.dng, extent: extent, availableMemory: .max))
-            } else {
-                XCTAssertNoThrow(try AppleRAW.dimensions(dng: source.dng, extent: extent, availableMemory: .max))
-                XCTAssertEqual(source.usesDefaultCropIdentity, cropped)
+        for cropped in [false, true] {
+            for userCrop: Bool? in [nil, false, true] { // absent, full or non-full in the RAW IFD
+                try tiffFixture(rawCrop: cropped, rawUserCrop: userCrop).write(to: url)
+                let source = try AppleRAW.sourceGeometry(url, checkCancellation: {})
+                let size = CGSize(width: cropped ? 480 : 960, height: cropped ? 400 : 800)
+                for mode in [AppleRAW.DecodeMode.preview, .full] {
+                    let plan = try AppleRAW.decodePlan(dng: source.dng, nativeSize: size, mode: mode)
+                    XCTAssertEqual(plan.width, Int(size.width))
+                    XCTAssertEqual(plan.height, Int(size.height))
+                    XCTAssertEqual(plan.defaultUserCrop, userCrop == true ? [0.25, 0.125, 0.625, 0.875] : nil)
+                    let identity = AppleRAW.decoderIdentity(os: "test", version: "8.dng",
+                        usesDefaultCrop: source.usesDefaultCropIdentity, usesUserCrop: plan.defaultUserCrop != nil)
+                    XCTAssertEqual(identity, "apple-raw-v1:test:8.dng" + (cropped ? ":default-crop-v1" : "")
+                                   + (userCrop == true ? ":user-crop-v1" : ""))
+                }
             }
         }
         var malformed = tiffFixture(rawCrop: false, rawUserCrop: false)
@@ -165,6 +171,40 @@ final class AppleRAWTests: XCTestCase {
         XCTAssertThrowsError(try AppleRAW.sourceGeometry(url, checkCancellation: {}))
         try Data([73, 73, 42]).write(to: url)
         XCTAssertThrowsError(try AppleRAW.sourceGeometry(url, checkCancellation: {}))
+    }
+
+    func testFloatUserCropUsesTIFFByteOrderAndDoesNotRelaxOtherFields() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        for bigEndian in [false, true] {
+            func plan(_ tag: UInt16, _ values: [Float]) throws -> AppleRAW.DecodePlan {
+                try tiffFixture(rawCrop: false, rawUserCrop: nil, floatField: (tag, values), bigEndian: bigEndian).write(to: url)
+                let source = try AppleRAW.sourceGeometry(url, checkCancellation: {})
+                return try AppleRAW.decodePlan(dng: source.dng, nativeSize: CGSize(width: 960, height: 800), mode: .preview)
+            }
+            let quattro: [Float] = [0.178097, 0, 0.821903, 1]
+            XCTAssertEqual(try plan(51125, quattro).defaultUserCrop, quattro.map(Double.init))
+            XCTAssertNil(try plan(51125, [0, 0, 1, 1]).defaultUserCrop)
+            for invalid: [Float] in [[0, 0, 1], [.nan, 0, 1, 1], [0, 0, .infinity, 1], [-0.1, 0, 1, 1], [0.7, 0, 0.2, 1]] {
+                XCTAssertThrowsError(try plan(51125, invalid))
+            }
+            XCTAssertThrowsError(try plan(50720, [960, 800])) // DefaultCropSize cannot use FLOAT.
+        }
+    }
+
+    func testUserCropNeverShrinksDecodeOrBypassesGeometryChecks() throws {
+        let key = kCGImagePropertyDNGDefaultUserCrop as String
+        var dng = fullCrop
+        dng[key] = [0, 0, 0.125, 0.125]
+        let plan = try AppleRAW.decodePlan(dng: dng, nativeSize: extent.size, mode: .preview)
+        let baked = CGRect(x: 0, y: 0, width: 90, height: 80)
+        XCTAssertThrowsError(try AppleRAW.decodePlan(dng: dng, nativeSize: baked.size, mode: .preview))
+        XCTAssertThrowsError(try plan.outputDimensions(baked, availableMemory: .max))
+        for value: [Any] in [[0, 0, 0], [0, 0, 1, 2], [-0.1, 0, 1, 1], [0, 1, 1, 1],
+                             [0.5, 0, 0.4, 1], [0, 0, Double.nan, 1], [0, true, 1, 1]] {
+            dng[key] = value
+            XCTAssertThrowsError(try AppleRAW.decodePlan(dng: dng, nativeSize: extent.size, mode: .preview))
+        }
     }
 
     func testPreviewPlanKeepsOriginalGeometryAndBoundsDecodedPixels() throws {
@@ -226,7 +266,7 @@ final class AppleRAWTests: XCTestCase {
     func testStoredSensorCapCannotBeHiddenBySmallActiveArea() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        try tiffFixture(rawCrop: false, rawUserCrop: false, storedWidth: 20000, storedHeight: 20000).write(to: url)
+        try tiffFixture(rawCrop: false, rawUserCrop: true, storedWidth: 20000, storedHeight: 20000).write(to: url)
         XCTAssertThrowsError(try AppleRAW.sourceGeometry(url, checkCancellation: {}))
     }
 
@@ -247,7 +287,7 @@ final class AppleRAWTests: XCTestCase {
     func testFullDecodeCapsStoredSensorEvenWhenCropIsSmall() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        try tiffFixture(rawCrop: false, rawUserCrop: false, storedWidth: 6000, storedHeight: 4001).write(to: url)
+        try tiffFixture(rawCrop: false, rawUserCrop: true, storedWidth: 6000, storedHeight: 4001).write(to: url)
         let source = try AppleRAW.sourceGeometry(url, checkCancellation: {})
         XCTAssertEqual(source.storedWidth, 6000)
         XCTAssertEqual(source.storedHeight, 4001)
@@ -308,11 +348,12 @@ final class AppleRAWTests: XCTestCase {
         XCTAssertThrowsError(try AppleRAW.sourceGeometry(url, checkCancellation: {}))
     }
 
-    private func tiffFixture(rawCrop: Bool, rawUserCrop: Bool, storedWidth: UInt32 = 960, storedHeight: UInt32 = 800,
+    private func tiffFixture(rawCrop: Bool, rawUserCrop: Bool?, storedWidth: UInt32 = 960, storedHeight: UInt32 = 800,
                              missingActive: Bool = false, fractionalTag: UInt16? = nil, conflictingRAW: Bool = false,
-                             activeWidth: UInt32 = 960, activeHeight: UInt32 = 800) -> Data {
+                             activeWidth: UInt32 = 960, activeHeight: UInt32 = 800,
+                             floatField: (tag: UInt16, values: [Float])? = nil, bigEndian: Bool = false) -> Data {
         func uint(_ value: UInt32, bytes: Int) -> Data {
-            Data((0..<bytes).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) })
+            Data((0..<bytes).map { UInt8(truncatingIfNeeded: value >> ((bigEndian ? bytes - 1 - $0 : $0) * 8)) })
         }
         typealias Tags = [UInt16: (UInt16, [UInt32])]
         func directory(_ tags: Tags, offset: Int) -> Data {
@@ -324,7 +365,7 @@ final class AppleRAWTests: XCTestCase {
                 var payload = Data()
                 for value in values {
                     payload.append(uint(value, bytes: bytes))
-                    if type == 5 { payload.append(uint(tag == fractionalTag ? 7 : 1, bytes: 4)) }
+                    if type == 5 { payload.append(uint(tag == 51125 ? 8 : tag == fractionalTag ? 7 : 1, bytes: 4)) }
                 }
                 entries.append(uint(UInt32(tag), bytes: 2))
                 entries.append(uint(UInt32(type), bytes: 2))
@@ -343,16 +384,20 @@ final class AppleRAWTests: XCTestCase {
         }
         var root: Tags = [256: (4, [480]), 257: (4, [400]), 262: (3, [2]), 330: (4, [0]),
             50706: (1, [1, 4, 0, 0]), 50829: (4, [0, 0, 400, 480]),
-            50719: (4, [0, 0]), 50720: (4, [480, 400]), 51125: (5, [0, 0, 1, 1])]
+            50719: (4, [0, 0]), 50720: (4, [480, 400]), 51125: (5, [1, 2, 6, 8])]
         if conflictingRAW { root[262] = (3, [32803]) }
         let rawOffset = 8 + directory(root, offset: 8).count
         root[330] = (4, [UInt32(rawOffset)])
         var raw: Tags = [254: (4, [0]), 256: (4, [storedWidth]), 257: (4, [storedHeight]), 262: (3, [34892]),
             50829: (4, [0, 0, activeHeight, activeWidth]), 50719: (4, rawCrop ? [120, 80] : [0, 0]),
-            50720: (4, rawCrop ? [480, 400] : [activeWidth, activeHeight]), 51125: (5, rawUserCrop ? [1, 0, 1, 1] : [0, 0, 1, 1])]
+            50720: (4, rawCrop ? [480, 400] : [activeWidth, activeHeight])]
+        if let rawUserCrop { raw[51125] = (5, rawUserCrop ? [2, 1, 5, 7] : [0, 0, 8, 8]) }
         if missingActive { raw.removeValue(forKey: 50829) }
         if let fractionalTag, let field = raw[fractionalTag] { raw[fractionalTag] = (5, field.1) }
-        var data = Data([73, 73, 42, 0, 8, 0, 0, 0])
+        if let floatField { raw[floatField.tag] = (11, floatField.values.map(\.bitPattern)) }
+        var data = Data(bigEndian ? [77, 77] : [73, 73])
+        data.append(uint(42, bytes: 2))
+        data.append(uint(8, bytes: 4))
         data.append(directory(root, offset: 8))
         data.append(directory(raw, offset: rawOffset))
         return data

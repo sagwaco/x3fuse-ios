@@ -163,6 +163,8 @@ pub struct Session {
     /// Oriented size before crop, and the as-shot temperature and tint.
     size: (u32, u32),
     as_shot: (f32, f32),
+    /// Absolute WB already baked into Apple RAW pixels; None means original as-shot.
+    prepared_apple_wb: Option<(f32, f32)>,
     /// None after a failed or cancelled preparation. The next render retries.
     prepared: Option<PreparedImage>,
     prepared_key: String,
@@ -271,6 +273,7 @@ impl Session {
             default,
             size,
             as_shot: prepared.as_shot_white_balance(),
+            prepared_apple_wb: None,
             prepared: Some(prepared),
             stamp,
             decoder_identity: None,
@@ -312,14 +315,22 @@ impl Session {
     fn check_recipe(&self, recipe: &EditRecipe) -> Result<()> {
         if self.decoder_identity.is_some() {
             recipe.validate_dng(false).map_err(invalid)?;
-            if recipe.temperature.is_some()
-                || recipe.tint != 0.
-                || recipe.white_balance_gains.is_some()
-                || recipe.dng_demosaic.is_some()
-            {
+            if recipe.white_balance_gains.is_some() || recipe.dng_demosaic.is_some() {
                 return Err(invalid(
-                    "Apple RAW supports only as-shot white balance and demosaic",
+                    "Channel gains and demosaic overrides are unavailable for this decoder",
                 ));
+            }
+            if let Some(k) = recipe.temperature {
+                if self.kind == Kind::Photo {
+                    return Err(invalid(
+                        "Camera white balance is unavailable for rendered photos",
+                    ));
+                }
+                if !apple_raw::valid_white_balance(k, recipe.tint) {
+                    return Err(invalid("White balance is outside the Apple RAW range"));
+                }
+            } else if recipe.tint != 0. {
+                return Err(invalid("Apple RAW tint requires an absolute temperature"));
             }
             return Ok(());
         }
@@ -470,7 +481,21 @@ impl Session {
         cancel: &AtomicBool,
     ) -> Result<x3f_render::RenderedImage> {
         options.logical_dimensions = self.logical_dimensions;
-        let recipe = self.recipe(json)?;
+        let mut recipe = self.recipe(json)?;
+        if matches!(self.kind, Kind::Dng | Kind::CameraRaw) {
+            let requested = recipe
+                .temperature
+                .map(|k| (k, recipe.tint))
+                .unwrap_or(self.as_shot);
+            if requested != self.prepared_apple_wb.unwrap_or(self.as_shot) {
+                return Err(invalid(
+                    "Reopen the RAW image with the requested white balance",
+                ));
+            }
+            // Core Image applied WB before producing linear RGB; never apply it again here.
+            recipe.temperature = None;
+            recipe.tint = 0.;
+        }
         if self.decoder_identity.is_some() || recipe.x3i_source == X3iSource::Merge {
             self.check_source(cancel)?;
         }

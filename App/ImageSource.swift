@@ -27,10 +27,11 @@ enum ImageSourceTypes {
 enum ImageSourceDecoder {
     // Called on EngineWorker's serial queue. Both decoders return unrotated linear sRGB;
     // the shared engine applies the single saved EXIF orientation to previews and exports.
-    static func decode(url: URL, availableMemory: UInt64, mode: AppleRAW.DecodeMode,
+    static func decode(url: URL, availableMemory: UInt64, mode: AppleRAW.DecodeMode, whiteBalance: AppleRAW.WhiteBalance? = nil,
                        checkCancellation: () throws -> Void) throws -> AppleRAWImage {
         if url.pathExtension.lowercased() == "dng" {
-            return try AppleRAW.decode(url: url, availableMemory: availableMemory, mode: mode, checkCancellation: checkCancellation)
+            return try AppleRAW.decode(url: url, availableMemory: availableMemory, mode: mode, whiteBalance: whiteBalance,
+                                       checkCancellation: checkCancellation)
         }
         return try autoreleasepool {
             let revision = try AppleRAW.sourceHash(url, checkCancellation: checkCancellation)
@@ -49,7 +50,8 @@ enum ImageSourceDecoder {
                 throw AppleRAWError("The source is not a supported photo or native camera RAW image.")
             }
             let identity: String
-            var baseline: Double = 0, temperature: Float = 6500
+            var baseline: Double = 0
+            var asShot = AppleRAW.WhiteBalance(temperature: 6500, tint: 0)
             let orientation: UInt16, plan: AppleRAW.DecodePlan, image: CIImage, normalizeCoverage: Bool
             if type.conforms(to: .rawImage) {
                 // Never fall back to the ImageIO image of a RAW: that may be its embedded JPEG.
@@ -62,10 +64,9 @@ enum ImageSourceDecoder {
                 let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: " ", with: "_")
                 identity = "\(prefix):\(os):\(type.identifier):\(raw.decoderVersion.rawValue)"
                 baseline = Double(raw.baselineExposure)
-                temperature = raw.neutralTemperature
-                guard (1...8).contains(orientation), abs(baseline) <= 16,
-                      (500...50000).contains(temperature) else { throw AppleRAWError("Invalid camera RAW metadata.") }
+                guard (1...8).contains(orientation), abs(baseline) <= 16 else { throw AppleRAWError("Invalid camera RAW metadata.") }
                 try AppleRAW.configure(raw, baseline: baseline)
+                asShot = try AppleRAW.applyWhiteBalance(whiteBalance, to: raw)
                 plan = try decodePlan(raw.nativeSize, mode: mode, availableMemory: availableMemory)
                 raw.scaleFactor = plan.scale
                 try checkCancellation()
@@ -73,6 +74,7 @@ enum ImageSourceDecoder {
                 image = output
                 normalizeCoverage = plan.scale < 1
             } else {
+                guard whiteBalance == nil else { throw AppleRAWError("Camera white balance is not available for rendered photos.") }
                 guard ImageSourceTypes.photos.contains(type),
                       let width = properties[kCGImagePropertyPixelWidth as String] as? NSNumber,
                       let height = properties[kCGImagePropertyPixelHeight as String] as? NSNumber else {
@@ -116,7 +118,8 @@ enum ImageSourceDecoder {
             return AppleRAWImage(rgba: rgba, metadata: AppleRAWMetadata(
                 width: UInt32(image.extent.width), height: UInt32(image.extent.height),
                 originalWidth: UInt32(plan.width), originalHeight: UInt32(plan.height), orientation: orientation,
-                sourceRevision: revision, decoderIdentity: identity, baselineExposure: baseline, asShotTemperature: temperature),
+                sourceRevision: revision, decoderIdentity: identity, baselineExposure: baseline, asShotTemperature: asShot.temperature,
+                asShotTint: asShot.tint, preparedWhiteBalance: whiteBalance),
                 canExportFullResolution: plan.width * plan.height <= AppleRAW.maximumPixels)
         }
     }

@@ -14,11 +14,14 @@ struct AppleRAWMetadata: Codable {
     let height: UInt32
     let originalWidth: UInt32
     let originalHeight: UInt32
+    var defaultUserCrop: [Double]? = nil
     let orientation: UInt16
     let sourceRevision: String
     let decoderIdentity: String
     let baselineExposure: Double
     let asShotTemperature: Float
+    var asShotTint: Float = 0
+    var preparedWhiteBalance: AppleRAW.WhiteBalance?
 }
 
 struct AppleRAWImage {
@@ -34,10 +37,41 @@ enum AppleRAW {
 
     enum DecodeMode: Equatable { case preview, full }
 
+    struct WhiteBalance: Codable, Equatable {
+        static let temperatureRange: ClosedRange<Double> = 2000...50000
+        static let tintRange: ClosedRange<Double> = -150...150
+        let temperature: Float
+        let tint: Float
+    }
+
+    static func applyWhiteBalance(_ requested: WhiteBalance?, to raw: CIRAWFilter) throws -> WhiteBalance {
+        let asShot = WhiteBalance(temperature: raw.neutralTemperature, tint: raw.neutralTint)
+        guard (500...50000).contains(asShot.temperature), asShot.tint.isFinite else {
+            throw AppleRAWError("The camera white balance metadata is unsupported.")
+        }
+        if let requested {
+            guard WhiteBalance.temperatureRange.contains(Double(requested.temperature)),
+                  WhiteBalance.tintRange.contains(Double(requested.tint)) else {
+                throw AppleRAWError("The white balance is outside the Apple RAW decoder range.")
+            }
+            if requested != asShot {
+                raw.neutralTemperature = requested.temperature
+                raw.neutralTint = requested.tint
+                // Allow tiny decoder read-back rounding, not an ignored or clamped WB setting.
+                guard abs(raw.neutralTemperature - requested.temperature) <= 0.5,
+                      abs(raw.neutralTint - requested.tint) <= 0.05 else {
+                    throw AppleRAWError("The RAW decoder did not accept the requested white balance.")
+                }
+            }
+        }
+        return asShot
+    }
+
     struct DecodePlan {
         let width: Int
         let height: Int
         let scale: Float
+        var defaultUserCrop: [Double]? = nil
 
         func outputDimensions(_ extent: CGRect, availableMemory: UInt64) throws -> (Int, Int) {
             let expectedWidth = Double(width) * Double(scale)
@@ -62,7 +96,15 @@ enum AppleRAW {
 
     static func decodePlan(dng: [String: Any], nativeSize: CGSize, mode: DecodeMode) throws -> DecodePlan {
         let (width, height) = try originalDimensions(dng: dng, extent: CGRect(origin: .zero, size: nativeSize))
-        return try decodePlan(width: width, height: height, mode: mode)
+        var plan = try decodePlan(width: width, height: height, mode: mode)
+        if let value = dng[kCGImagePropertyDNGDefaultUserCrop as String] {
+            let edges = try numbers(value, count: 4) // top, left, bottom, right in the decoded DefaultCrop
+            guard edges.allSatisfy({ (0...1).contains($0) }), edges[0] < edges[2], edges[1] < edges[3] else {
+                throw AppleRAWError("The DNG user crop is not a positive rectangle inside the default crop.")
+            }
+            if edges != [0, 0, 1, 1] { plan.defaultUserCrop = edges }
+        }
+        return plan
     }
 
     static func decodePlan(width: Int, height: Int, mode: DecodeMode) throws -> DecodePlan {
@@ -100,8 +142,8 @@ enum AppleRAW {
         }
     }
 
-    static func decoderIdentity(os: String, version: String, usesDefaultCrop: Bool) -> String {
-        "apple-raw-v1:\(os):\(version)" + (usesDefaultCrop ? ":default-crop-v1" : "")
+    static func decoderIdentity(os: String, version: String, usesDefaultCrop: Bool, usesUserCrop: Bool = false) -> String {
+        "apple-raw-v1:\(os):\(version)" + (usesDefaultCrop ? ":default-crop-v1" : "") + (usesUserCrop ? ":user-crop-v1" : "")
     }
 
     static func dngDecoder(current: CIRAWDecoderVersion, supported: [CIRAWDecoderVersion]) throws -> CIRAWDecoderVersion {
@@ -167,7 +209,7 @@ enum AppleRAW {
                 switch type {
                 case 1: bytesPerElement = 1
                 case 3: bytesPerElement = 2
-                case 4, 13: bytesPerElement = 4
+                case 4, 11, 13: bytesPerElement = 4
                 case 5, 10: bytesPerElement = 8
                 default: throw AppleRAWError("The DNG geometry uses an unsupported TIFF field type.")
                 }
@@ -182,7 +224,7 @@ enum AppleRAW {
                 case 50719, 50720: validField = (type == 3 || type == 4 || type == 5) && elements == 2
                 case 50730: validField = type == 10 && elements == 1
                 case 50829: validField = type == 4 && elements == 4
-                case 51125: validField = type == 5 && elements == 4
+                case 51125: validField = (type == 5 || type == 11) && elements == 4
                 default: validField = false
                 }
                 guard validField else {
@@ -193,6 +235,11 @@ enum AppleRAW {
                     : try read(uint(entries, start + 8, 4), byteCount)
                 tags[tag] = try (0..<elements).map { element in
                     let start = element * bytesPerElement
+                    if type == 11 {
+                        let edge = Float(bitPattern: UInt32(uint(value, start, 4)))
+                        guard edge.isFinite else { throw AppleRAWError("The DNG user crop has a nonfinite edge.") }
+                        return Double(edge)
+                    }
                     if type == 5 || type == 10 {
                         let numerator = uint(value, start, 4), denominator = uint(value, start + 4, 4)
                         let n = type == 10 ? Double(Int32(bitPattern: UInt32(numerator))) : Double(numerator)
@@ -300,11 +347,6 @@ enum AppleRAW {
             height = cropSize[1]
         } else if active[0] != 0 || active[1] != 0 {
             throw AppleRAWError("This DNG has ambiguous active-area crop defaults.")
-        }
-        if let crop = dng[kCGImagePropertyDNGDefaultUserCrop as String] {
-            guard try numbers(crop, count: 4) == [0, 0, 1, 1] else {
-                throw AppleRAWError("DNG user crops are not supported by this decoder.")
-            }
         }
         if let scale = dng[kCGImagePropertyDNGDefaultScale as String] {
             guard try numbers(scale, count: 2) == [1, 1] else {
@@ -417,7 +459,8 @@ enum AppleRAW {
     }
 
     // Call this helper on a background serial queue.
-    static func decode(url: URL, availableMemory: UInt64, mode: DecodeMode = .preview, checkCancellation: () throws -> Void) throws -> AppleRAWImage {
+    static func decode(url: URL, availableMemory: UInt64, mode: DecodeMode = .preview, whiteBalance: WhiteBalance? = nil,
+                       checkCancellation: () throws -> Void) throws -> AppleRAWImage {
         try autoreleasepool {
             try checkCancellation()
             let revision = try sourceHash(url, checkCancellation: checkCancellation)
@@ -448,11 +491,9 @@ enum AppleRAW {
                 throw AppleRAWError("The DNG decoder or orientation is unsupported.")
             }
             let baseline = source.baselineExposure
-            guard abs(baseline) <= 16, Float(baseline).isFinite, raw.neutralTemperature.isFinite,
-                  (500...50000).contains(raw.neutralTemperature) else {
-                throw AppleRAWError("The DNG exposure or white balance metadata is unsupported.")
-            }
+            guard abs(baseline) <= 16 else { throw AppleRAWError("The DNG exposure metadata is unsupported.") }
             try configure(raw, baseline: baseline)
+            let asShot = try applyWhiteBalance(whiteBalance, to: raw)
             // Scaling can change the decoder's native size. Check source geometry first.
             _ = try originalDimensions(dng: dng, extent: CGRect(origin: .zero, size: raw.nativeSize))
             raw.scaleFactor = plan.scale
@@ -468,11 +509,12 @@ enum AppleRAW {
             try checkCancellation()
             let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: " ", with: "_")
             let identity = decoderIdentity(os: os, version: raw.decoderVersion.rawValue,
-                                           usesDefaultCrop: source.usesDefaultCropIdentity)
+                                         usesDefaultCrop: source.usesDefaultCropIdentity, usesUserCrop: plan.defaultUserCrop != nil)
             return AppleRAWImage(rgba: rgba, metadata: AppleRAWMetadata(width: UInt32(width), height: UInt32(height),
                 originalWidth: UInt32(plan.width), originalHeight: UInt32(plan.height),
-                orientation: UInt16(orientation), sourceRevision: revision, decoderIdentity: identity,
-                baselineExposure: baseline, asShotTemperature: raw.neutralTemperature),
+                defaultUserCrop: plan.defaultUserCrop, orientation: UInt16(orientation), sourceRevision: revision, decoderIdentity: identity,
+                baselineExposure: baseline, asShotTemperature: asShot.temperature, asShotTint: asShot.tint,
+                preparedWhiteBalance: whiteBalance),
                 canExportFullResolution: source.canExportFullResolution(width: plan.width, height: plan.height))
         }
     }

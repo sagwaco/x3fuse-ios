@@ -59,37 +59,53 @@ final class SensorControlsTests: XCTestCase {
         let apple = try await engine.normalize(EditSettings(canonicalJSON: """
         {"film":null,"denoise":0,"seed":777,"contrast":15,"rotation":1,"sharpen":18,"texture":25,"wheels":{"balance":30}}
         """))
-        let photo = try await CopiedAdjustments(recipe: sigma, isSigma: true).applied(to: apple, targetIsSigma: false, info: info, worker: engine)
+        let photo = try await CopiedAdjustments(recipe: sigma, kind: .sigma).applied(to: apple, targetKind: .photo, info: info, worker: engine)
         XCTAssertEqual(photo.exposure, sigma.exposure)
         for key in ["crop", "rotation", "pitch", "yaw", "straighten", "seed", "rawColor", "baseCurve", "temperature", "whiteBalanceGains", "denoise", "fillLight", "dngDemosaic", "x3iSource"] {
             XCTAssertEqual(photo.fields[key], apple.fields[key], key)
         }
         XCTAssertEqual(photo.fields["wheels"], sigma.fields["wheels"])
-        let pasted = try await CopiedAdjustments(recipe: apple, isSigma: false).applied(to: sigma, targetIsSigma: true, info: info, worker: engine)
+        let pasted = try await CopiedAdjustments(recipe: apple, kind: .photo).applied(to: sigma, targetKind: .sigma, info: info, worker: engine)
         for key in ["rawColor", "baseCurve", "temperature", "whiteBalanceGains", "denoise", "fillLight", "crop", "seed"] {
             XCTAssertEqual(pasted.fields[key], sigma.fields[key], key)
         }
         for key in ["exposure", "contrast", "sharpen", "texture", "wheels"] { XCTAssertEqual(pasted.fields[key], apple.fields[key], key) }
-        let sigmaToSigma = try await CopiedAdjustments(recipe: sigma, isSigma: true).applied(to: apple, targetIsSigma: true, info: info, worker: engine)
+        let sigmaToSigma = try await CopiedAdjustments(recipe: sigma, kind: .sigma).applied(to: apple, targetKind: .sigma, info: info, worker: engine)
         XCTAssertEqual(sigmaToSigma.fields["rawColor"], sigma.fields["rawColor"])
         XCTAssertEqual(sigmaToSigma.fields["fillLight"], sigma.fields["fillLight"])
         XCTAssertEqual(sigmaToSigma.fields["seed"], apple.fields["seed"])
+    }
+
+    func testAppleWhiteBalancePastesOnlyBetweenAppleRAWDecoders() async throws {
+        let destination = try EditSettings(canonicalJSON: #"{"temperature":5500,"tint":12,"denoise":0}"#)
+        var recipe = EditSettings()
+        for temperature in [Double(2850), nil] {
+            recipe.temperature = temperature
+            recipe.tint = temperature == nil ? 0 : -15
+            let copied = CopiedAdjustments(recipe: recipe, kind: .appleRAW)
+            for kind: CopiedAdjustments.Source in [.appleRAW, .sigma, .photo] {
+                let target = kind == .photo ? EditSettings() : destination
+                let applied = try await copied.applied(to: target, targetKind: kind, info: info, worker: engine)
+                XCTAssertEqual(applied.temperature, kind == .appleRAW ? temperature : target.temperature)
+                XCTAssertEqual(applied.tint, kind == .appleRAW ? recipe.tint : target.tint)
+            }
+        }
     }
 
     func testPasteTransfersFilmFilterButNotAnUnavailableCameraLookOrUnknownFields() async throws {
         let blackAndWhite = try await engine.applyLook("kodak_doublex", to: EditSettings())
         var filtered = blackAndWhite
         filtered.fields["monochrome"] = .object(["filter": .string("red")])
-        let photo = try await CopiedAdjustments(recipe: filtered, isSigma: true).applied(to: EditSettings(canonicalJSON: "{\"film\":null,\"denoise\":0}"), targetIsSigma: false, info: info, worker: engine)
+        let photo = try await CopiedAdjustments(recipe: filtered, kind: .sigma).applied(to: EditSettings(canonicalJSON: "{\"film\":null,\"denoise\":0}"), targetKind: .photo, info: info, worker: engine)
         XCTAssertEqual(photo.film, blackAndWhite.film)
         XCTAssertEqual(photo.fields["monochrome"], filtered.fields["monochrome"])
         let unavailable = try await engine.applyLook("FCBlue", to: EditSettings())
-        let pasted = try await CopiedAdjustments(recipe: unavailable, isSigma: true).applied(to: filtered, targetIsSigma: true, info: info, worker: engine)
+        let pasted = try await CopiedAdjustments(recipe: unavailable, kind: .sigma).applied(to: filtered, targetKind: .sigma, info: info, worker: engine)
         XCTAssertEqual(pasted.film, blackAndWhite.film)
         XCTAssertEqual(pasted.fields["monochrome"], filtered.fields["monochrome"])
         do {
-            _ = try await CopiedAdjustments(recipe: EditSettings(canonicalJSON: "{\"unknownSensorTune\":5}"), isSigma: true)
-                .applied(to: filtered, targetIsSigma: false, info: info, worker: engine)
+            _ = try await CopiedAdjustments(recipe: EditSettings(canonicalJSON: "{\"unknownSensorTune\":5}"), kind: .sigma)
+                .applied(to: filtered, targetKind: .photo, info: info, worker: engine)
             XCTFail("Unsupported recipes must not be salvaged for paste")
         } catch { XCTAssertTrue(error.localizedDescription.contains("unknownSensorTune")) }
     }

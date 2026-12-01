@@ -37,7 +37,7 @@ final class MediaWorkflowTests: XCTestCase {
         let name = "Photo-\(token).jpg"
         XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 30), app.debugDescription)
         let changed = try changeExposure(app)
-        app.buttons["Export and recipes"].tap()
+        app.openExportMenu()
         app.buttons["JPEG"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["export.share"].waitForExistence(timeout: 60), app.debugDescription)
 

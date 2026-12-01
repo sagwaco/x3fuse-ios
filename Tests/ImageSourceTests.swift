@@ -1,4 +1,5 @@
 import XCTest
+import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 @testable import X3FuseNative
@@ -211,6 +212,153 @@ final class ImageSourceTests: XCTestCase {
         XCTAssertEqual(small.metadata.width, 1024)
         XCTAssertTrue(out.lastPathComponent.contains("preview-1024x1536"))
         XCTAssertEqual(small.rgba[0], 0.25, accuracy: 0.015)
+    }
+
+    // A single linear RGB strip, using the public DNG SDK's 05_PGTM2_unsigned8 calibration.
+    private func wbDNG() throws -> URL {
+        func words<T: FixedWidthInteger>(_ values: [T]) -> Data {
+            values.map(\.littleEndian).withUnsafeBytes { Data($0) }
+        }
+        func shorts(_ v: UInt16...) -> Data { words(v) }
+        func longs(_ v: UInt32...) -> Data { words(v) }
+        let strip = words(Array(repeating: UInt16(8000), count: 200 * 200 * 3))
+        var entries = Data(), extra = Data()
+        func tag(_ id: UInt16, _ type: UInt16, _ count: UInt32, _ value: Data) {
+            entries += shorts(id, type) + longs(count)
+            if value.count <= 4 { entries += value + Data(repeating: 0, count: 4 - value.count) }
+            else { entries += longs(UInt32(512 + extra.count)); extra += value }
+        }
+        tag(254, 4, 1, longs(0)); tag(256, 4, 1, longs(200)); tag(257, 4, 1, longs(200))
+        tag(258, 3, 3, shorts(16, 16, 16)); tag(259, 3, 1, shorts(1)); tag(262, 3, 1, shorts(34892))
+        tag(273, 4, 1, longs(1024)); tag(274, 3, 1, shorts(1)); tag(277, 3, 1, shorts(3))
+        tag(278, 4, 1, longs(200)); tag(279, 4, 1, longs(UInt32(strip.count))); tag(284, 3, 1, shorts(1))
+        tag(50706, 1, 4, Data([1, 4, 0, 0])); tag(50707, 1, 4, Data([1, 1, 0, 0]))
+        tag(50708, 2, 12, Data("Test Camera\0".utf8)); tag(50717, 4, 3, longs(65535, 65535, 65535))
+        tag(50718, 5, 2, longs(1,1, 1,1)); tag(50719, 3, 2, shorts(0,0)); tag(50720, 3, 2, shorts(200,200))
+        tag(50721, 10, 9, longs(1037,1000, 0,1, 0,1, 0,1, 1,1, 0,1, 0,1, 0,1, 1212,1000))
+        tag(50728, 5, 3, longs(1,1, 1,1, 1,1)); tag(50778, 3, 1, shorts(23))
+        tag(51125, 5, 4, longs(1,8, 1,4, 7,8, 3,4)) // top, left, bottom, right
+        var data = shorts(0x4949, 42) + longs(8) + shorts(UInt16(entries.count / 12)) + entries + longs(0)
+        data += Data(repeating: 0, count: 512 - data.count) + extra
+        data += Data(repeating: 0, count: 1024 - data.count) + strip
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("dng")
+        try data.write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func centerRGB(_ image: CIImage) throws -> [UInt8] {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = CIContext(options: [.workingColorSpace: try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB)),
+                                          .workingFormat: CIFormat.RGBAf])
+        context.render(image, toBitmap: &pixel, rowBytes: 4,
+                       bounds: CGRect(x: floor(image.extent.midX), y: floor(image.extent.midY), width: 1, height: 1),
+                       format: .RGBA8, colorSpace: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)))
+        return Array(pixel.prefix(3))
+    }
+
+    func testEditableDNGWhiteBalanceAndOptionalCameraRAW() async throws {
+        let env = ProcessInfo.processInfo.environment
+        var inputs = [try wbDNG()]
+        if let path = env["X3FUSE_WB_DNG"] { inputs.append(URL(fileURLWithPath: path)) }
+        if let path = env["X3FUSE_WB_CAMERA_RAW"] { inputs.append(URL(fileURLWithPath: path)) }
+        for url in inputs { try await checkWhiteBalance(url) }
+    }
+
+    private func checkWhiteBalance(_ url: URL) async throws {
+        let store = AssetStore.application, hash = try AppleRAW.sourceHash(url) {}
+        let asset = try store.importFile(url), copy = asset.sourceURL(in: store.root)
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        let engine = EngineWorker()
+        defer { engine.releaseSession() }
+        let info = try await engine.prepare(asset: asset), identity = try XCTUnwrap(info.decoderIdentity)
+        XCTAssertTrue(identity.hasPrefix(asset.isDNG ? "apple-raw-v1:" : "apple-camera-raw-v1:"), identity)
+        var settings = info.defaultRecipe
+        XCTAssertNil(settings.temperature)
+        XCTAssertEqual(settings.tint, 0)
+        settings["sharpen"] = 0
+        let original = try await engine.render(asset: asset, settings: settings).frame
+        // A first slider edit keeps the other axis at the camera's unrounded neutral.
+        for (temperature, tint) in [(info.asShotTemperature + 50, info.asShotTint), (info.asShotTemperature, info.asShotTint + 10)] {
+            var manual = settings
+            manual.temperature = temperature
+            manual.tint = tint
+            let changed = try await engine.render(asset: asset, settings: manual).frame
+            XCTAssertNotEqual(changed.pixels, original.pixels, "First manual WB edit (\(temperature), \(tint)) had no effect")
+        }
+        settings.temperature = 2850 // Tungsten preset, neutral tint.
+        let tungsten = try await engine.render(asset: asset, settings: settings).frame
+        XCTAssertNotEqual(original.pixels, tungsten.pixels, "Temperature did not change \(url.lastPathComponent)")
+        settings.tint = 60
+        let custom = try await engine.render(asset: asset, settings: settings)
+        XCTAssertNotEqual(tungsten.pixels, custom.frame.pixels, "Tint did not change \(url.lastPathComponent)")
+        settings.temperature = nil
+        settings.tint = 0
+        let restored = try await engine.render(asset: asset, settings: settings).frame
+        XCTAssertEqual(restored.pixels, original.pixels, "As Shot must restore the camera neutral, not a Kelvin approximation")
+
+        if asset.isDNG {
+            XCTAssertEqual(CropRect(recipe: info.defaultRecipe), CropRect(x: 0.25, y: 0.125, width: 0.5, height: 0.75))
+            XCTAssertEqual([original.width, original.height], [100, 150])
+            settings.fields["crop"] = .null
+            let uncropped = try await engine.render(asset: asset, settings: settings).frame
+            XCTAssertEqual([uncropped.width, uncropped.height], [200, 200])
+
+            // Independent, single-application reference, bypassing both EngineWorker WB and Rust.
+            let raw = try XCTUnwrap(CIRAWFilter(imageURL: copy))
+            raw.decoderVersion = try AppleRAW.dngDecoder(current: raw.decoderVersion, supported: raw.supportedDecoderVersions)
+            try AppleRAW.configure(raw, baseline: 0)
+            func verify(_ frame: PixelFrame, tint: Float) throws -> [UInt8] {
+                raw.neutralTemperature = 2850
+                raw.neutralTint = tint
+                let expected = try centerRGB(XCTUnwrap(raw.outputImage))
+                let center = (frame.height / 2) * frame.bytesPerRow + (frame.width / 2) * 4
+                for c in 0..<3 { XCTAssertEqual(Int(frame.pixels[center + c]), Int(expected[c]), accuracy: 2, "WB was not applied once") }
+                return expected
+            }
+            _ = try verify(tungsten, tint: 0)
+            let expected = try verify(custom.frame, tint: 60)
+
+            let doc = RecipeDocument(version: 3, sourceRevision: hash, recipe: custom.recipe, decoderIdentity: identity)
+            let checked = try await engine.validateDocument(asset: asset, json: doc.json, previous: nil)
+            _ = try store.saveEdits(NativeEdits(assetID: asset.id, renderVersion: info.renderVersion, document: checked,
+                                                decoderIdentity: identity, sourceDefaults: info.defaultRecipe), for: asset, replacing: nil)
+            await engine.releaseSessionAndWait()
+            guard case .current(let saved) = try store.loadEdits(for: asset).content else { return XCTFail("Missing saved RAW recipe") }
+            try saved.validateStoredDocument(for: asset, requireInstalledDecoder: true)
+            let reopened = try await engine.validateDocument(asset: asset, json: saved.document.json, previous: nil)
+            XCTAssertEqual(reopened.recipe.temperature, 2850)
+            XCTAssertEqual(reopened.recipe.tint, 60)
+            XCTAssertEqual(CropRect(recipe: reopened.recipe), CropRect(recipe: info.defaultRecipe))
+            let reapplied = try await engine.render(asset: asset, settings: reopened.recipe).frame
+            XCTAssertEqual(reapplied.pixels, custom.frame.pixels)
+            for format: ExportFormat in [.jpeg, .tiff] {
+                let out = try await engine.export(asset: asset, settings: reopened.recipe, format: format).url
+                defer { try? FileManager.default.removeItem(at: out) }
+                let image = try XCTUnwrap(CIImage(contentsOf: out))
+                XCTAssertEqual(image.extent.size, CGSize(width: 100, height: 150))
+                let rgb = try centerRGB(image)
+                for c in 0..<3 { XCTAssertEqual(Int(rgb[c]), Int(expected[c]), accuracy: format == .jpeg ? 4 : 2, format.rawValue) }
+            }
+        }
+        XCTAssertEqual(try AppleRAW.sourceHash(copy) {}, hash)
+        XCTAssertEqual(try AppleRAW.sourceHash(url) {}, hash)
+    }
+
+    func testImageIORejectsRAWWhiteBalance() async throws {
+        let asset = try AssetStore.application.importFile(fixture(.jpeg))
+        defer { try? FileManager.default.removeItem(at: asset.sourceURL(in: AssetStore.application.root).deletingLastPathComponent()) }
+        let engine = EngineWorker()
+        defer { engine.releaseSession() }
+        let info = try await engine.prepare(asset: asset)
+        var edit = info.defaultRecipe
+        edit.temperature = 2850
+        do { _ = try await engine.render(asset: asset, settings: edit); XCTFail("ImageIO rendered a RAW WB override") }
+        catch { XCTAssertTrue(error.localizedDescription.lowercased().contains("white balance"), error.localizedDescription) }
+        let normalized = try await engine.normalize(edit)
+        let doc = RecipeDocument(version: 3, sourceRevision: info.sourceRevision, recipe: normalized, decoderIdentity: info.decoderIdentity)
+        do { _ = try await engine.validateDocument(asset: asset, json: doc.json, previous: nil); XCTFail("ImageIO accepted a RAW WB document") }
+        catch { XCTAssertTrue(error.localizedDescription.lowercased().contains("white balance"), error.localizedDescription) }
     }
 
     func testProxyEditRendersAndExportsFullResolutionFromOriginal() async throws {

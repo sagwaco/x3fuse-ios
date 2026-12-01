@@ -89,7 +89,7 @@ bool x3f_cancel_is_set(const X3fCancel *cancel);
  * packed, top-down, extended-linear sRGB. RGB must be finite; alpha must be 1.
  * Keep negative and above-one RGB. Force decode orientation up; pass the source
  * EXIF orientation separately. Pixels cover the native default-cropped RAW frame
- * with as-shot WB and file BaselineExposure applied exactly once, or the full
+ * with the declared WB and file BaselineExposure applied exactly once, or the full
  * primary ImageIO photo (not an embedded thumbnail), alpha flattened on black
  * in linear sRGB. Swift validates source type/geometry and decoder settings;
  * DNG additionally requires validated crop, scale and active area.
@@ -98,10 +98,16 @@ bool x3f_cancel_is_set(const X3fCancel *cancel);
  * apple-raw-v1:<OS/build>:<decoder> (DNG), apple-imageio-v1:<source UTI>
  * or apple-camera-raw-v1:<OS/build>:<source UTI>:<decoderVersion>,
  * baselineExposure:finite number (evidence only), asShotTemperature:positive f32.
+ * Optional asShotTint:finite f32 (default 0) describes the camera neutral.
+ * RAW-only preparedWhiteBalance:{temperature:2000..50000, tint:-150..150}
+ * identifies the absolute Core Image WB already in rgba; omit it for as-shot.
  * Identity is printable ASCII without spaces, at most 256 bytes. RAW identities
  * include a nonempty OS/build and decoder; encode OS spaces as underscores.
- * DNG appends :default-crop-v1 for default-crop or implicit geometry. Keep the
- * exact existing identity for explicit full-area interpretation.
+ * DNG appends :default-crop-v1 for default-crop or implicit geometry. Optional
+ * defaultUserCrop:[top,left,bottom,right] describes normalized, un-oriented DNG
+ * DefaultUserCrop edges relative to that default-cropped frame, not a baked crop.
+ * Non-full user crops append :user-crop-v1 and seed the oriented default recipe.
+ * Absent/full user crops and WB adjustments leave existing identities unchanged.
  * Optional paired originalWidth/originalHeight:u32 give the unscaled, un-oriented
  * default-cropped frame size, not the sensor active frame size;
  * omit both for full buffers. Source size must cover the decoded dimensions
@@ -111,8 +117,10 @@ bool x3f_cancel_is_set(const X3fCancel *cancel);
  * JPEG/TIFF export from reduced buffers is unsupported. Reopen full pixels first.
  * No unknown keys. The engine copies RGB, checks the
  * source hash and stable stamp, and does not retain rgba. out is NULL on error.
- * Apple-decoded sessions require denoise=0, default denoiseOptions, as-shot WB
- * and no Foveon controls or explicit dngDemosaic. Sigma DNG export is unavailable.
+ * Apple-decoded sessions require denoise=0, default denoiseOptions and no
+ * Foveon controls, channel gains or explicit dngDemosaic. RAW render/export
+ * requires pixels prepared with the recipe's WB; the engine does not apply it
+ * again. ImageIO photos do not allow RAW WB. Sigma DNG export is unavailable.
  * Apple-decoded documents use native-only version 3 with decoderIdentity. Desktop version
  * 1/2 documents are incompatible. Do not offer desktop sidecar exchange.
  */

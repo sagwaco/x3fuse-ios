@@ -22,7 +22,7 @@ final class CompareSmokeTests: XCTestCase {
         let capture = XCTAttachment(screenshot: app.screenshot())
         capture.name = "Landscape RAW with vectorscope"; capture.lifetime = .keepAlways; add(capture)
 
-        app.buttons["Export and recipes"].tap()
+        app.openExportMenu()
         app.buttons["editor.info"].tap()
         XCTAssertTrue(app.staticTexts["ISO, 400"].waitForExistence(timeout: 30), "Show the actual camera tags from the embedded Sigma JPEG.")
         let shutter = app.staticTexts["Shutter speed, 1/25 s"]
@@ -46,7 +46,7 @@ final class CompareSmokeTests: XCTestCase {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == YES AND enabled == YES"), object: exposure)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 90), .completed)
         exposure.adjust(toNormalizedSliderPosition: 0.65)
-        app.buttons["Export and recipes"].tap()
+        app.openExportMenu()
         app.buttons["editor.compare"].tap()
         let divider = app.descendants(matching: .any)["compare.divider"].firstMatch
         XCTAssertTrue(divider.waitForExistence(timeout: 90), "Both real render passes must finish.")

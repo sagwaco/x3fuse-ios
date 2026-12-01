@@ -59,6 +59,7 @@ struct ImageInfo {
     let asShotTemperature: Double
     let catalog: FilmCatalog
     let prepareMilliseconds: Double
+    var asShotTint: Double = 0
     var sfdRequiredBytes: UInt64? = nil
     var asShotGains: [Double]? = nil
     var cameraProfiles: [CameraProfile] = []
@@ -119,6 +120,7 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
     private var enabled = true
     private var session: OpaquePointer?
     private var sessionMode: AppleRAW.DecodeMode?
+    private var sessionWhiteBalance: AppleRAW.WhiteBalance?
     private var sourceID: UUID?
     private var info: [String: Any] = [:]
 
@@ -164,7 +166,7 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
                              renderVersion: self.info["renderVersion"] as? Int ?? 0,
                              defaultRecipe: recipe, asShotTemperature: self.info["asShotTemperature"] as? Double ?? 6500,
                              catalog: try JSONDecoder().decode(FilmCatalog.self, from: Data(catalogJSON.utf8)),
-                             prepareMilliseconds: elapsed,
+                             prepareMilliseconds: elapsed, asShotTint: self.info["asShotTint"] as? Double ?? 0,
                              sfdRequiredBytes: self.info["sfdRequiredBytes"] as? UInt64,
                              asShotGains: self.info["asShotGains"] as? [Double],
                              cameraProfiles: try JSONDecoder().decode([CameraProfile].self, from: profiles),
@@ -214,7 +216,7 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
 
     func validateDocument(asset: ImportedAsset, json: String, previous: RecipeDocument?) async throws -> RecipeDocument {
         try await perform(allowInactiveValidation: true) { token in
-            guard self.sourceID == asset.id || self.lock.withLock({ self.enabled }) else { throw CancellationError() }
+            guard (self.sourceID == asset.id && self.session != nil) || self.lock.withLock({ self.enabled }) else { throw CancellationError() }
             try self.open(asset, token: token, reuseAnyMode: true)
             var recipeJSON: UnsafeMutablePointer<CChar>?
             defer { x3f_string_free(recipeJSON) }
@@ -275,10 +277,10 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
 
     private func renderNow(asset: ImportedAsset, settings: EditSettings, token: OpaquePointer) throws -> PreviewResult {
         let prepareStart = ContinuousClock.now
-        try self.open(asset, token: token)
+        let normalized = try self.normalizeNow(settings)
+        try self.open(asset, token: token, settings: normalized)
         let prepareMS = prepareStart.millisecondsToNow
         guard let session = self.session else { throw EngineFailure(message: "The image session is unavailable.") }
-        let normalized = try self.normalizeNow(settings)
         let recipe = try normalized.json
         var frame = X3fFrame()
         defer { x3f_frame_free(&frame) }
@@ -308,15 +310,14 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
             guard !asset.isSigmaRAW, source.isProxy, !source.canExportFullResolution, let identity = source.decoderIdentity else {
                 throw EngineFailure(message: "Preview export requires a reduced preview of a large image.")
             }
-            try self.open(asset, token: token)
+            let available = Self.rawDecodeMemoryBudget
+            let preview = try self.renderNow(asset: asset, settings: settings, token: token)
             guard self.info["sourceRevision"] as? String == source.sourceRevision,
                   self.info["decoderIdentity"] as? String == identity,
                   self.info["isProxy"] as? Bool == true, self.info["canExportFullResolution"] as? Bool == false,
                   self.info["width"] as? Int == source.width, self.info["height"] as? Int == source.height else {
                 throw EngineFailure(message: "The source or decoder changed. Reopen the image before saving its preview.")
             }
-            let available = Self.rawDecodeMemoryBudget
-            let preview = try self.renderNow(asset: asset, settings: settings, token: token)
             let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("Exports", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -340,19 +341,21 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
     func export(asset: ImportedAsset, settings: EditSettings, format: ExportFormat, options: RenderExportOptions) async throws -> ExportResult {
         guard asset.isSigmaRAW || format != .dng else { throw EngineFailure(message: "DNG conversion requires a Sigma RAW source.") }
         return try await perform { token in
-            try self.open(asset, token: token)
+            let normalized = try self.normalizeNow(settings)
+            if asset.isSigmaRAW || self.sourceID != asset.id {
+                try self.open(asset, token: token, reuseAnyMode: true)
+            }
             let previewInfo = self.info
             if !asset.isSigmaRAW {
                 try AppleRAW.validateFullExport(width: self.info["width"] as? Int ?? 0,
                                                 height: self.info["height"] as? Int ?? 0)
             }
-            defer { if !asset.isSigmaRAW { self.clearSession() } }
+            defer { if !asset.isSigmaRAW { self.dropPixels() } }
             if !asset.isSigmaRAW {
-                try self.open(asset, token: token, mode: .full)
+                try self.open(asset, token: token, mode: .full, settings: normalized)
                 try Self.validateExportSource(preview: previewInfo, full: self.info)
             }
             guard let session = self.session else { throw EngineFailure(message: "The image session is unavailable.") }
-            let normalized = try self.normalizeNow(settings)
             let recipe = try normalized.json
             let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("Exports", isDirectory: true)
@@ -395,15 +398,16 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
     }
 
     static func validateExportSource(preview: [String: Any], full: [String: Any]) throws {
-        guard let revision = preview["sourceRevision"] as? String,
-              let identity = preview["decoderIdentity"] as? String,
-              let width = preview["width"] as? Int, let height = preview["height"] as? Int,
-              full["sourceRevision"] as? String == revision,
-              full["decoderIdentity"] as? String == identity,
-              full["width"] as? Int == width, full["height"] as? Int == height,
-              full["isProxy"] as? Bool == false else {
+        guard sameSource(preview, full), full["isProxy"] as? Bool == false else {
             throw EngineFailure(message: "The source or decoder changed since the preview. Reload the image before export.")
         }
+    }
+
+    private static func sameSource(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+        guard let revision = a["sourceRevision"] as? String, let identity = a["decoderIdentity"] as? String,
+              let width = a["width"] as? Int, let height = a["height"] as? Int else { return false }
+        return b["sourceRevision"] as? String == revision && b["decoderIdentity"] as? String == identity
+            && b["width"] as? Int == width && b["height"] as? Int == height
     }
 
     static func canReuseSession(current: AppleRAW.DecodeMode?, requested: AppleRAW.DecodeMode,
@@ -412,11 +416,21 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
     }
 
     private func open(_ asset: ImportedAsset, token: OpaquePointer,
-                      mode: AppleRAW.DecodeMode = .preview, reuseAnyMode: Bool = false) throws {
+                      mode: AppleRAW.DecodeMode = .preview, reuseAnyMode: Bool = false, settings: EditSettings? = nil) throws {
         guard asset.hasSafeNames else { throw EngineFailure(message: "The asset manifest has an invalid filename.") }
-        if session != nil, sourceID == asset.id,
-           asset.isSigmaRAW || Self.canReuseSession(current: sessionMode, requested: mode, reuseAnyMode: reuseAnyMode) { return }
-        clearSession()
+        let requested = settings.flatMap { recipe in
+            recipe.temperature.map { AppleRAW.WhiteBalance(temperature: Float($0), tint: Float(recipe.tint)) }
+        }
+        if session != nil, sourceID == asset.id {
+            if asset.isSigmaRAW { return }
+            let asShot = AppleRAW.WhiteBalance(temperature: (info["asShotTemperature"] as? NSNumber)?.floatValue ?? 6500,
+                                               tint: (info["asShotTint"] as? NSNumber)?.floatValue ?? 0)
+            if Self.canReuseSession(current: sessionMode, requested: mode, reuseAnyMode: reuseAnyMode),
+               settings == nil || (requested ?? asShot) == (sessionWhiteBalance ?? asShot) { return }
+        }
+        if x3f_cancel_is_set(token) { throw CancellationError() }
+        // Keep the last verified source identity even if the replacement decode fails or is cancelled.
+        dropPixels()
         let interval = AppMetrics.signposter.beginInterval("Prepare")
         defer { AppMetrics.signposter.endInterval("Prepare", interval) }
         var opened: OpaquePointer?
@@ -425,7 +439,8 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
             let source = asset.sourceURL(in: AssetStore.application.root)
             if !asset.isSigmaRAW {
                 try autoreleasepool {
-                    let decoded = try ImageSourceDecoder.decode(url: source, availableMemory: Self.rawDecodeMemoryBudget, mode: mode) {
+                    let decoded = try ImageSourceDecoder.decode(url: source, availableMemory: Self.rawDecodeMemoryBudget,
+                                                                mode: mode, whiteBalance: requested) {
                         if x3f_cancel_is_set(token) { throw CancellationError() }
                     }
                     canExportFullResolution = decoded.canExportFullResolution
@@ -454,7 +469,12 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
                   metadata["defaultRecipe"] is [String: Any] else {
                 throw EngineFailure(message: "The engine returned invalid image metadata.")
             }
+            if !asset.isSigmaRAW, sourceID == asset.id, !Self.sameSource(info, metadata) {
+                throw EngineFailure(message: "The source or decoder changed. Reopen the image before editing.")
+            }
+            if x3f_cancel_is_set(token) { throw CancellationError() }
             session = opened
+            sessionWhiteBalance = requested
             sourceID = asset.id
             sessionMode = asset.isSigmaRAW ? nil : mode
             info = metadata
@@ -465,10 +485,15 @@ final class EngineWorker: ImageEngine, @unchecked Sendable {
         }
     }
 
-    private func clearSession() {
+    private func dropPixels() {
         x3f_session_free(session)
         session = nil
         sessionMode = nil
+        sessionWhiteBalance = nil
+    }
+
+    private func clearSession() {
+        dropPixels()
         sourceID = nil
         info = [:]
     }

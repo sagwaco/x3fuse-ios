@@ -58,6 +58,12 @@ reset privacy permissions, or format a card for this check.
    Cancel, then repeat with Done and undo the composition in one step. In Film,
    swipe to a different stock and compare the rendered result. On a Sigma RAW,
    switch back to an X3F/X3I camera color mode and confirm film turns off.
+   Open a DNG with a non-full DefaultUserCrop: check its initial framing, **Full
+   frame**, and **Reset**. In **Color**, compare As Shot with Tungsten, set a
+   custom temperature and tint, and compare the reopened edit and rendered
+   JPEG/TIFF with the preview. Repeat the color check on a native camera RAW.
+   On a large file, check slider and Compare latency: changing Apple RAW white
+   balance requires another decode, not just a change to the displayed pixels.
 5. Pick/rate two files and filter the library. Export selected images. Inspect
    dimensions, orientation, color profile, and (for TIFF) bit depth. Original
    conversions of Sigma captures are not the same as rendered edits. Files
