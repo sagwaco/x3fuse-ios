@@ -1,4 +1,5 @@
 //! GPU-only scene-linear RAW editing. The physical film implementation is GPL-3.0-only.
+mod bounded_render;
 mod camera;
 mod color;
 mod export;
@@ -9,6 +10,7 @@ mod preview;
 mod recipe;
 mod region;
 mod stocks;
+mod spill_store;
 pub use camera::{read_camera_profiles, CameraProfile, CameraProfiles};
 pub use color::{
     as_shot_channel_gains, as_shot_white_balance, pick_channel_gains, pick_white_balance,
@@ -65,6 +67,8 @@ pub enum RenderError {
     Invalid(String),
     #[error("GPU editing is unavailable: {0}")]
     Gpu(String),
+    #[error("{0}")]
+    Resource(String),
     #[error("Rendering cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -341,6 +345,12 @@ impl PreparedImage {
             .as_shot
             .get_or_init(|| as_shot_white_balance(&self.image.white_balance))
     }
+    /// Discard the optional whole-source upload before starting a bounded export.
+    pub fn release_gpu(&self) -> Result<(), RenderError> {
+        *self.gpu.lock()
+            .map_err(|_| RenderError::Gpu("Source unavailable".into()))? = None;
+        Ok(())
+    }
     /// Attaches the source file's calibration for camera-profile rendering.
     pub fn with_camera_profiles(mut self, camera_profiles: CameraProfiles) -> Self {
         self.camera_profiles = camera_profiles;
@@ -354,6 +364,8 @@ impl PreparedImage {
 }
 
 struct GpuSource {
+    /// Native coordinates of the first texel (zero for whole-source uploads).
+    origin: [u32; 2],
     device: wgpu::Device,
     view: wgpu::TextureView,
     bind: wgpu::BindGroup,
@@ -391,6 +403,37 @@ struct Workspace {
     peak: wgpu::Buffer,
     bindings: HashMap<[usize; 3], wgpu::BindGroup>,
 }
+// Device headroom is process-specific and includes already resident editor/decoder caches.
+// Simulator and desktop headroom do not describe the target iOS memory limit.
+fn check_device_memory(bytes: u64) -> Result<(), RenderError> {
+    #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+    {
+        unsafe extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        // No arguments; libSystem returns the current process's available bytes.
+        let available = unsafe { os_proc_available_memory() } as u64;
+        if available.checked_sub(192 << 20).is_none_or(|room| room < bytes) {
+            return Err(RenderError::Resource(
+                "Insufficient live memory for the next render allocation".into(),
+            ));
+        }
+    }
+    #[cfg(not(all(target_os = "ios", not(target_abi = "sim"))))]
+    let _ = bytes;
+    Ok(())
+}
+
+#[cfg(any(test, all(target_os = "ios", not(target_abi = "sim"))))]
+fn fast_rgb16_bytes(width: u32, height: u32, workspace: u64, fill_cells: u64) -> Option<u64> {
+    u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(6)?
+        .checked_add(workspace.checked_mul(BUFFERS as u64 + 1)?)?
+        .checked_add(fill_cells.checked_mul(64)?)?
+        .checked_add(4 << 20)
+}
+
 fn validate_scene(image: &SceneLinearImage, cancel: &AtomicBool) -> Result<(), RenderError> {
     cancelled(cancel)?;
     if image.width == 0
@@ -685,7 +728,26 @@ struct Look<'a> {
     scanner: bool,
     sigma_tone: bool,
 }
-impl Look<'_> {
+impl<'a> Look<'a> {
+    fn prepared(
+        image: &'a SceneLinearImage,
+        profiles: &'a CameraProfiles,
+        recipe: &EditRecipe,
+        dng: Option<bool>,
+    ) -> Result<Self, RenderError> {
+        let sensor = image.color_mode_calibration.as_ref();
+        Ok(Self {
+            calibration: profiles.selected(recipe)?,
+            native: profiles.native(recipe)?.zip(sensor),
+            metered_gray: if dng.is_some() {
+                0.184
+            } else {
+                profiles.metered_gray(sensor, image.white_balance.camera_to_rgb)
+            },
+            scanner: true,
+            sigma_tone: dng.is_none(),
+        })
+    }
     fn plain() -> Self {
         Self {
             calibration: None,
@@ -758,6 +820,16 @@ struct Plan {
     meter: Option<Parameters>,
 }
 impl Plan {
+    fn tile(&self, region_origin: [u32; 2], x: u32, y: u32, width: u32, height: u32) -> Tile {
+        Tile {
+            x, y, width, height,
+            // Continue diffusion through crop/region edges to the real sensor boundary.
+            origin: [
+                (region_origin[0] + x) as i32 - self.margin as i32,
+                (region_origin[1] + y) as i32 - self.margin as i32,
+            ],
+        }
+    }
     /// Padded `[width, height, origin x, origin y]` of a tile, as parameter slot 0.
     fn slot0(&self, tile: &Tile) -> [f32; 4] {
         [
@@ -1168,7 +1240,16 @@ impl Renderer {
         })
     }
     pub fn validate_source_size(&self, width: u32, height: u32) -> Result<(), RenderError> {
-        source_pages(width, height, &self.device.limits()).map(drop)
+        self.source_texture_bytes(width, height).map(drop)
+    }
+    /// Logical bytes of the fast path's entire padded RGBA32Float page array.
+    pub fn source_texture_bytes(&self, width: u32, height: u32) -> Result<u64, RenderError> {
+        let pages = source_pages(width, height, &self.device.limits())?;
+        u64::from(pages.width)
+            .checked_mul(u64::from(pages.height))
+            .and_then(|n| n.checked_mul(u64::from(pages.depth_or_array_layers)))
+            .and_then(|n| n.checked_mul(16))
+            .ok_or_else(|| RenderError::Invalid("Padded source texture size overflow".into()))
     }
 
     pub fn render(
@@ -1204,26 +1285,7 @@ impl Renderer {
                 .map_err(RenderError::Invalid)?;
         }
         let recipe = camera::effective_recipe(recipe);
-        // Sigma's native Color Mode needs the sensor calibration measured
-        // while preparing the scene.
-        let sensor = image.image.color_mode_calibration.as_ref();
-        let look = Look {
-            calibration: image.camera_profiles.selected(&recipe)?,
-            native: image.camera_profiles.native(&recipe)?.zip(sensor),
-            metered_gray: image
-                .camera_profiles
-                .metered_gray(sensor, image.image.white_balance.camera_to_rgb),
-            scanner: true,
-            sigma_tone: image.dng.is_none(),
-        };
-        let look = if image.dng.is_some() {
-            Look {
-                metered_gray: 0.184,
-                ..look
-            }
-        } else {
-            look
-        };
+        let look = Look::prepared(image.image(), &image.camera_profiles, &recipe, image.dng)?;
         let mut gpu = self.source(image, cancel)?;
         self.render_source(
             image.image(),
@@ -1298,7 +1360,11 @@ impl Renderer {
     ) -> Result<GpuSource, RenderError> {
         // Keep signed channels and HDR exactly; filtering is explicit in the shader
         // so this path does not require optional float32 texture filtering.
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        // Measure live headroom now: a recoverable out-of-memory then routes to a bounded render.
+        check_device_memory(
+            16 * u64::from(pages.width) * u64::from(pages.height) * u64::from(pages.depth_or_array_layers),
+        )?;
+        let texture = self.try_gpu_alloc(|| self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Prepared scene-linear RAW"),
             size: pages,
             mip_level_count: 1,
@@ -1307,7 +1373,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        }))?;
         // write_texture keeps staging until submission finishes. Bound both packing and
         // in-flight uploads rather than staging a second full-resolution texture.
         const BATCH: usize = 32 * 1024 * 1024;
@@ -1316,7 +1382,7 @@ impl Renderer {
         let cols = image.width.div_ceil(pages.width);
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(pages.width as usize * rows_per_chunk)
-            .map_err(|_| RenderError::Invalid("Cannot allocate texture upload strip".into()))?;
+            .map_err(|_| RenderError::Resource("Cannot allocate texture upload strip".into()))?;
         let mut pending = 0;
         for layer in 0..pages.depth_or_array_layers {
             let left = layer % cols * pages.width;
@@ -1367,6 +1433,7 @@ impl Renderer {
         // The sample pass reads the map only with Fill Light set.
         let bind = self.source_bind(&view, &[[0.; 2]]);
         Ok(GpuSource {
+            origin: [0; 2],
             device: self.device.clone(),
             view,
             bind,
@@ -1374,15 +1441,24 @@ impl Renderer {
             fill: None,
         })
     }
-    fn source_bind(&self, view: &wgpu::TextureView, map: &[[f32; 2]]) -> wgpu::BindGroup {
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+    fn fill_storage(&self, bytes: u64) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Fill Light map"),
-            size: std::mem::size_of_val(map) as u64,
+            size: bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        })
+    }
+    fn fill_buffer(&self, map: &[[f32; 2]]) -> wgpu::Buffer {
+        let buffer = self.fill_storage(std::mem::size_of_val(map) as u64);
         self.queue
             .write_buffer(&buffer, 0, bytemuck::cast_slice(map));
+        buffer
+    }
+    fn source_bind(&self, view: &wgpu::TextureView, map: &[[f32; 2]]) -> wgpu::BindGroup {
+        self.bind_window(view, &self.fill_buffer(map))
+    }
+    fn bind_window(&self, view: &wgpu::TextureView, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Prepared RAW source"),
             layout: &self.source_layout,
@@ -1419,6 +1495,33 @@ impl Renderer {
         tiling: Option<(u32, u32)>,
         look: Look<'_>,
     ) -> Result<Plan, RenderError> {
+        let (mut plan, origin) = self.frame_plan(image, recipe, options, look)?;
+        let candidates = tiling.map_or_else(
+            || tiling_candidates(plan.width, plan.height, options.max_dimension),
+            |t| vec![t],
+        );
+        let (columns, rows, bytes) = choose_tiling(
+            plan.width, plan.height, plan.margin, self.buffer_limit(), &candidates,
+        ).ok_or_else(|| {
+            let message = "Effect radius exceeds this GPU's tile memory limit. Reduce the grain blur, scatter size, or halation size.".into();
+            // A full RGB16 render can still use the bounded spill path; a preview cannot.
+            if options.rgba8 { RenderError::Gpu(message) } else { RenderError::Resource(message) }
+        })?;
+        for (y, th) in rows {
+            for &(x, tw) in &columns {
+                plan.tiles.push(plan.tile(origin, x, y, tw, th));
+            }
+        }
+        plan.buffer_bytes = bytes;
+        Ok(plan)
+    }
+    fn frame_plan(
+        &self,
+        image: &SceneLinearImage,
+        recipe: &EditRecipe,
+        options: RenderOptions,
+        look: Look<'_>,
+    ) -> Result<(Plan, [u32; 2]), RenderError> {
         let Look {
             calibration,
             native,
@@ -1599,37 +1702,7 @@ impl Renderer {
             detail,
         );
         let meter = (base[55][1] > 0.).then_some(base);
-        let candidates = match tiling {
-            Some(tiling) => vec![tiling],
-            None => tiling_candidates(width, height, options.max_dimension),
-        };
-        let (columns, rows, buffer_bytes) =
-            choose_tiling(width, height, margin, self.buffer_limit(), &candidates).ok_or_else(
-                || {
-                    RenderError::Gpu(
-                    "Effect radius exceeds this GPU's tile memory limit. Reduce the grain blur, scatter size, or halation size."
-                        .into(),
-                )
-                },
-            )?;
-        let tiles = rows
-            .iter()
-            .flat_map(|&(y, th)| {
-                columns.iter().map(move |&(x, tw)| Tile {
-                    x,
-                    y,
-                    width: tw,
-                    height: th,
-                    // Expand through crop edges into the original frame; only the
-                    // actual sensor boundary clamps. Crop/zoom must not change diffusion.
-                    origin: [
-                        (geom.region_x + x) as i32 - margin as i32,
-                        (geom.region_y + y) as i32 - margin as i32,
-                    ],
-                })
-            })
-            .collect();
-        Ok(Plan {
+        let plan = Plan {
             width,
             height,
             full_width,
@@ -1641,10 +1714,10 @@ impl Renderer {
                 height: height as f32 / geom.full_height as f32,
             }),
             margin,
-            tiles,
+            tiles: Vec::new(),
             passes,
             output,
-            buffer_bytes,
+            buffer_bytes: 0,
             tables,
             fill,
             meter,
@@ -1656,7 +1729,8 @@ impl Renderer {
                     native.and_then(|(_, sensor)| sensor.color_dq.as_ref()),
                 ))
                 .collect(),
-        })
+        };
+        Ok((plan, [geom.region_x, geom.region_y]))
     }
     fn buffer_limit(&self) -> u64 {
         (self.device.limits().max_storage_buffer_binding_size as u64)
@@ -1690,37 +1764,43 @@ impl Renderer {
             .workspace
             .lock()
             .map_err(|_| RenderError::Gpu("Renderer unavailable".into()))?;
+        #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+        if !options.rgba8 {
+            // Retire source uploads before measuring live headroom. Cached buffers can
+            // be larger than this plan; a new readback would use the cached size.
+            self.wait_for_queue(cancel)?;
+            let size = cached.as_ref()
+                .map_or(plan.buffer_bytes, |w| w.size.max(plan.buffer_bytes));
+            let cells = plan.fill.map_or(0, |_| {
+                let (_, w, h) = fill::grid_size(image.width, image.height);
+                u64::from(w) * u64::from(h)
+            });
+            let bytes = fast_rgb16_bytes(width, height, size, cells)
+                .ok_or_else(|| RenderError::Resource("RGB16 workspace size overflow".into()))?;
+            check_device_memory(bytes)?;
+        }
         if cached
             .as_ref()
             .is_none_or(|workspace| workspace.size < plan.buffer_bytes)
         {
             *cached = None;
-            *cached = Some(self.new_workspace(plan.buffer_bytes));
+            *cached = Some(self.try_gpu_alloc(|| self.new_workspace(plan.buffer_bytes))?);
         }
         let workspace = cached.as_mut().unwrap();
         if let Some(weights) = plan.fill {
             self.bind_fill(source, image, weights);
         }
-        if let Some(tables) = &plan.tables {
-            self.queue.write_buffer(
-                &workspace.spectral,
-                0,
-                bytemuck::cast_slice(&tables.spectral),
-            );
-            self.queue
-                .write_buffer(&workspace.tc_lut, 0, bytemuck::cast_slice(&tables.tc_lut));
-        }
-        self.queue
-            .write_buffer(&workspace.curves, 0, bytemuck::cast_slice(&plan.curves));
+        self.upload_tables(workspace, &plan);
         if options.rgba8 {
             self.frame_buffer(workspace, frame_bytes);
         } else if workspace.readback.is_none() {
-            workspace.readback = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+            let size = workspace.size;
+            workspace.readback = Some(self.try_gpu_alloc(|| self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Preview readback"),
-                size: workspace.size,
+                size,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
-            }));
+            }))?);
         }
         let mut data = if options.rgba8 {
             Pixels::Rgba8(Vec::new())
@@ -1730,14 +1810,14 @@ impl Renderer {
                 .ok_or_else(|| RenderError::Invalid("Output size overflow".into()))?;
             let mut rgb = Vec::new();
             rgb.try_reserve_exact(samples)
-                .map_err(|_| RenderError::Invalid("Cannot allocate full-resolution output".into()))?;
+                .map_err(|_| RenderError::Resource("Cannot allocate full-resolution output".into()))?;
             rgb.resize(samples, 0u16);
             Pixels::Rgb16(rgb)
         };
         // The boost peak covers the whole source, so it is found before any tile.
         // Later queue writes apply after this submit, so tiles may reuse slot 0.
         if let Some(params) = &plan.meter {
-            self.meter(source, workspace, params);
+            self.meter(source, workspace, params, true);
         }
         for (index, tile) in plan.tiles.iter().enumerate() {
             cancelled(cancel)?;
@@ -2052,7 +2132,20 @@ impl Renderer {
         p[40] = source[2];
         Ok(p)
     }
+    fn upload_tables(&self, workspace: &Workspace, plan: &Plan) {
+        if let Some(tables) = &plan.tables {
+            self.queue.write_buffer(&workspace.spectral, 0, bytemuck::cast_slice(&tables.spectral));
+            self.queue.write_buffer(&workspace.tc_lut, 0, bytemuck::cast_slice(&tables.tc_lut));
+        }
+        self.queue.write_buffer(&workspace.curves, 0, bytemuck::cast_slice(&plan.curves));
+    }
     fn new_workspace(&self, size: u64) -> Workspace {
+        self.sized_workspace(size, BUFFERS)
+    }
+    fn sized_workspace(&self, size: u64, count: usize) -> Workspace {
+        self.workspace_with_usage(size, count, wgpu::BufferUsages::empty())
+    }
+    fn workspace_with_usage(&self, size: u64, count: usize, extra: wgpu::BufferUsages) -> Workspace {
         let buffer = |label, size, usage| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -2067,12 +2160,12 @@ impl Renderer {
         Workspace {
             size,
             frame: None,
-            buffers: (0..BUFFERS)
+            buffers: (0..count)
                 .map(|_| {
                     buffer(
                         "Editor pixels",
                         size,
-                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | extra,
                     )
                 })
                 .collect(),
@@ -2099,9 +2192,9 @@ impl Renderer {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             ),
             peak: buffer(
-                "Highlight boost peak",
+                "Highlight boost peak and source window validation",
                 16,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             ),
             bindings: HashMap::new(),
         }
@@ -2172,15 +2265,19 @@ impl Renderer {
         })
     }
     /// Records `meter`: the frame's highest film raw exposure, into `peak`.
-    fn meter(&self, source: &GpuSource, workspace: &mut Workspace, params: &Parameters) {
+    fn meter(&self, source: &GpuSource, workspace: &mut Workspace, params: &Parameters, clear: bool) {
+        let mut params = *params;
+        params[63][2..].copy_from_slice(&source.origin.map(f32::from_bits));
         self.queue
-            .write_buffer(&workspace.uniform, 0, bytemuck::cast_slice(params));
+            .write_buffer(&workspace.uniform, 0, bytemuck::cast_slice(&params));
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Highlight boost peak"),
             });
-        encoder.clear_buffer(&workspace.peak, 0, None);
+        if clear {
+            encoder.clear_buffer(&workspace.peak, 0, None);
+        }
         let size = source.view.texture().size();
         let bind = self.bind(workspace, [0, 0, 1]);
         {
@@ -2230,6 +2327,7 @@ impl Renderer {
         for (slot, pass) in plan.passes.iter().chain(&pack).enumerate() {
             let mut params = pass.params;
             params[0] = slot0;
+            params[63][2..].copy_from_slice(&source.origin.map(f32::from_bits));
             let indices = pass.buffers;
             // Each dispatch has its own aligned uniform slot. Rewriting a single
             // slot before submit would make every dispatch see the last parameters.

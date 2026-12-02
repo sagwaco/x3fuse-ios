@@ -1723,9 +1723,14 @@ dependencies = [
 name = "x3fuse-engine"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "flate2",
+ "image",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
+ "tiff",
  "x3f-core",
  "x3f-render",
 ]

@@ -30,7 +30,8 @@ impl ExportResize {
         Ok(())
     }
 
-    fn dimensions(self, width: u32, height: u32) -> Result<(u32, u32), RenderError> {
+    /// Fit within both bounds without upscaling; round the nonlimiting edge to a pixel.
+    pub fn dimensions(self, width: u32, height: u32) -> Result<(u32, u32), RenderError> {
         self.validate().map_err(RenderError::Invalid)?;
         if width == 0 || height == 0 {
             return Err(RenderError::Invalid(
@@ -76,7 +77,7 @@ impl RenderedImage {
         } else {
             // Filter light, not encoded values, so edges keep their brightness in each profile.
             let transfer: Vec<_> = (0..=65535)
-                .map(|value| decode(value as f32 / 65535., self.color_profile))
+                .map(|value| self.color_profile.decode_sample(value))
                 .collect();
             let linear = LinearPixels { input, transfer };
             let filtered = match resize.method {
@@ -97,7 +98,7 @@ impl RenderedImage {
             filtered
                 .into_raw()
                 .into_iter()
-                .map(|value| quantize16(encode(value, self.color_profile)))
+                .map(|value| self.color_profile.encode_sample(value))
                 .collect()
         };
         cancelled(cancel)?;
@@ -158,6 +159,23 @@ fn area(
         }
     }
     Ok(output)
+}
+
+impl ColorProfile {
+    /// Decode a transfer-encoded RGB16 channel to profile-linear light for filtering.
+    pub fn decode_sample(self, value: u16) -> f32 {
+        decode(f32::from(value) / 65535., self)
+    }
+
+    /// Apply this profile's transfer curve and round back to a full-range RGB16 channel.
+    pub fn encode_sample(self, linear: f32) -> u16 {
+        quantize16(encode(linear, self))
+    }
+
+    /// ICC bytes describing the transfer-encoded export samples.
+    pub fn export_icc(self) -> Vec<u8> {
+        self.icc()
+    }
 }
 
 // These transfer functions match the output encoding in render.wgsl.

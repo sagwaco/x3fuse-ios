@@ -23,7 +23,7 @@ extension LoadedEdits {
     }
 }
 
-enum BatchFormat: String, CaseIterable {
+enum BatchFormat: String, Codable, CaseIterable {
     case jpeg = "Rendered JPEG", tiff = "Rendered TIFF", dng = "Original DNG", originalTIFF = "Original TIFF", embeddedJPEG = "Embedded JPEG"
 
     static func available(for assets: [ImportedAsset]) -> [Self] {
@@ -42,22 +42,12 @@ enum BatchFormat: String, CaseIterable {
     }
 }
 
-extension AssetLibrary {
-    func conversionPaths(for asset: ImportedAsset, fileExtension: String) throws -> (source: URL, output: URL) {
-        let source = asset.sourceURL(in: store.root)
-        guard asset.isSigmaRAW else {
-            throw EditStorageError("Original conversion requires an imported Sigma X3F or X3I.")
-        }
-        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Exports", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let stem = URL(fileURLWithPath: asset.name).deletingPathExtension().lastPathComponent
-        return (source, directory.appendingPathComponent("\(stem)-\(UUID().uuidString).\(fileExtension)"))
-    }
-}
-
 extension AppModel {
     var canStartBatchExport: Bool {
+        batchExport.pending == nil && batchExport.unreadable == nil && canRunExport
+    }
+
+    var canRunExport: Bool {
         canWorkInForeground && !isExporting && !isImporting && !isBenchmarking && !selectionLoading && !isApplyingLook
             && adjustment == nil && !isCropping && !isTransferringRecipe && !isPreparingNoise
     }
@@ -78,84 +68,236 @@ final class BatchExportController: ObservableObject {
     @Published private(set) var outputs: [URL] = []
     @Published private(set) var failures: [Issue] = []
     @Published private(set) var warnings: [Issue] = []
-    private var engine: (any ImageEngine)?
+    @Published private(set) var pending: ExportJob?
+    @Published private(set) var unreadable: UnreadableExportJob?
+    @Published var showsRecoveredOutputs = false
+    @Published private(set) var pauseReason: String?
+    private weak var owner: AppModel?
+    private var activeItem: UUID?
+    private var attempt: UUID?
     private var resumePreviewAfterCancel = false
     var completed: Int { outputs.count + failures.count }
 
     func reset() {
-        guard task == nil else { return }
-        total = 0; cancelled = false; resumePreviewAfterCancel = false; outputs = []; failures = []; warnings = []
+        guard task == nil, pending == nil else { return }
+        total = 0; cancelled = false; pauseReason = nil; resumePreviewAfterCancel = false; showsRecoveredOutputs = false
+        outputs = []; failures = []; warnings = []
+    }
+
+    func recover(model: AppModel) async throws {
+        guard task == nil, pending == nil else { return }
+        owner = model
+        let discovered: ExportJob?
+        do { discovered = try await model.jobStore.discover() }
+        catch let problem as UnreadableExportJob { unreadable = problem; return }
+        guard let job = discovered, task == nil else { return }
+        pending = job; total = job.items.count; showsRecoveredOutputs = true
+        pauseReason = "An interrupted export is ready to resume."
+        try await restore(job, model: model)
     }
 
     func start(model: AppModel, assets: [ImportedAsset], format: BatchFormat, options: RenderExportOptions,
-               originalOptions: OriginalConversionOptions = OriginalConversionOptions()) {
+               originalOptions: OriginalConversionOptions = OriginalConversionOptions(), fromEditor: Bool = false) {
         guard task == nil, model.canStartBatchExport, !assets.isEmpty, format.accepts(options, originalOptions) else { return }
         let ids = Set(assets.map(\.id))
         let items = model.assets.filter { ids.contains($0.id) }
         guard items.count == ids.count, BatchFormat.available(for: items).contains(format) else { return }
         reset()
+        var editor = fromEditor ? model.currentEdits : nil
+        editor?.sourceDefaults = nil
         total = items.count
-        model.isExporting = true
-        engine = model.worker
-        current = "Saving pending edits…"
-        model.status = "Preparing export…"
-        task = Task {
-            defer {
-                model.worker.releaseSession()
-                if !model.canWorkInForeground { model.worker.setActive(false) }
-                model.status = cancelled ? "Export cancelled. \(outputs.count) saved." : "Export finished. \(outputs.count) saved, \(failures.count) failed."
-                model.isExporting = false
-                engine = nil; current = nil; cancelling = false; task = nil
-                if model.canWorkInForeground, !cancelled || resumePreviewAfterCancel { model.requestPreview() }
-            }
+        launch(model) {
             let unsaved = await model.prepareForBatchExport()
-            // Original conversion decodes from the source, not from the editor's RAW session.
-            if format.original != nil { await model.worker.releaseSessionAndWait() }
-            for asset in items {
-                if Task.isCancelled { cancelled = true; break }
-                current = asset.name
-                do {
-                    let result: (url: URL, warnings: [String])
-                    if let rendered = format.rendered {
-                        guard !unsaved.contains(asset.id) else {
-                            throw EditStorageError("Pending edits could not be saved. No older recipe was exported.")
+            let job = try await model.jobStore.create(assets: items, format: format, options: options, originalOptions: originalOptions,
+                sourceRoot: model.library.root, unsaved: unsaved, editor: editor, fromEditor: fromEditor)
+            self.pending = job
+            return job
+        }
+    }
+
+    func resume(model: AppModel) {
+        guard let job = pending, task == nil, model.canRunExport else { return }
+        if model.selectedID != nil { showsRecoveredOutputs = false }
+        launch(model) {
+            _ = await model.prepareForBatchExport()
+            return job
+        }
+    }
+
+    private func launch(_ model: AppModel, prepare: @escaping () async throws -> ExportJob) {
+        owner = model; model.isExporting = true; pauseReason = nil; cancelled = false
+        current = "Preparing export…"; model.status = current!
+        attempt = UUID()
+        task = Task {
+            do {
+                let job = try await prepare()
+                try Task.checkCancellation()
+                if job.format.original != nil || job.items.first?.asset.isSigmaRAW == false { await model.worker.releaseSessionAndWait() }
+                try await restore(job, model: model)
+                for item in job.items {
+                    try Task.checkCancellation()
+                    if try await model.jobStore.outcome(job, item) != nil { continue }
+                    activeItem = item.id
+                    current = "Preparing \(item.asset.name)…"
+                    do {
+                        let (staged, notes) = try await render(job, item, model: model)
+                        try Task.checkCancellation()
+                        current = "Publishing \(item.asset.name)…"
+                        let dest = try await model.jobStore.publish(job, item, staged: staged, warnings: notes)
+                        append(.saved(notes), item, dest, job: job, model: model)
+                    } catch {
+                        if Task.isCancelled { throw CancellationError() }
+                        if let pause = error as? ExportPaused ?? ExportPaused.forDisk(error) { throw pause }
+                        if let finished = try await model.jobStore.outcome(job, item) {
+                            append(finished, item, await model.jobStore.destination(job, item), job: job, model: model)
+                        } else if try await model.jobStore.hasWork(job, item) {
+                            throw ExportPaused(message: "\(item.asset.name): \(error.localizedDescription) Saved work was kept. Resume to retry, or cancel to discard it.")
+                        } else {
+                            let failure = ExportOutcome.failed(error.localizedDescription)
+                            try await model.jobStore.record(failure, job, item)
+                            append(failure, item, nil, job: job, model: model)
                         }
-                        let loaded = try await model.library.loadEdits(asset)
-                        try Task.checkCancellation()
-                        let info = try await model.worker.prepare(asset: asset)
-                        guard info.canExportFullResolution else { throw EditStorageError("Full-resolution export is unavailable for this source.") }
-                        var document = try loaded.document(for: info)
-                        try Task.checkCancellation()
-                        document.recipe = try await model.worker.normalize(document.recipe)
-                        try Task.checkCancellation()
-                        let valid = try await model.worker.validateDocument(asset: asset, json: document.json, previous: nil)
-                        try Task.checkCancellation()
-                        let exported = try await model.worker.export(asset: asset, settings: valid.recipe, format: rendered, options: options)
-                        result = (exported.url, exported.warnings)
-                    } else if let original = format.original {
-                        let paths = try await model.library.conversionPaths(for: asset, fileExtension: original.fileExtension)
-                        try Task.checkCancellation()
-                        let notes = try await OriginalConversion.convert(source: paths.source, destination: paths.output, format: original,
-                            options: originalOptions)
-                        result = (paths.output, notes)
-                    } else { throw EditStorageError("Unsupported export format.") }
-                    // A cancellation racing with publication must not hide the finished file.
-                    outputs.append(result.url)
-                    if !result.warnings.isEmpty { warnings.append(Issue(id: asset.id, name: asset.name, detail: result.warnings.joined(separator: "\n"))) }
-                } catch is CancellationError { cancelled = true; break }
-                catch { failures.append(Issue(id: asset.id, name: asset.name, detail: error.localizedDescription)) }
+                    }
+                    activeItem = nil
+                }
+                try Task.checkCancellation()
+                try await model.jobStore.discard(job)
+                pending = nil
+            } catch {
+                if cancelling { await discardPending(model) }
+                else if let problem = error as? UnreadableExportJob { unreadable = problem }
+                else if pauseReason == nil {
+                    if pending != nil {
+                        pauseReason = (error as? ExportPaused ?? ExportPaused.forDisk(error))?.message ?? error.localizedDescription
+                    } else { model.message = error.localizedDescription }
+                }
             }
-            if Task.isCancelled { cancelled = true }
+            model.worker.releaseSession()
+            if !model.canWorkInForeground { model.worker.setActive(false) }
+            if pending == nil { pauseReason = nil }
+            model.status = pauseReason.map { "Export paused. " + $0 } ?? (cancelled ? "Export cancelled. \(outputs.count) saved." :
+                "Export finished. \(outputs.count) saved, \(failures.count) failed.")
+            model.isExporting = false
+            attempt = nil; activeItem = nil; current = nil; cancelling = false; task = nil
+            if model.canWorkInForeground, pauseReason == nil, !cancelled || resumePreviewAfterCancel { model.requestPreview() }
+        }
+    }
+
+    private func restore(_ job: ExportJob, model: AppModel) async throws {
+        outputs = []; failures = []; warnings = []
+        for item in job.items {
+            if let result = try await model.jobStore.outcome(job, item) {
+                append(result, item, await model.jobStore.destination(job, item), job: job, model: model)
+            }
+        }
+    }
+
+    private func append(_ result: ExportOutcome, _ item: ExportJob.Item, _ url: URL?, job: ExportJob, model: AppModel) {
+        switch result {
+        case .saved(let notes):
+            if let url {
+                outputs.append(url)
+                if job.fromEditor, item.asset.id == model.selectedID { model.exportURL = url }
+            }
+            if !notes.isEmpty {
+                let detail = notes.joined(separator: "\n")
+                warnings.append(Issue(id: item.asset.id, name: item.asset.name, detail: detail))
+                if job.fromEditor { model.message = detail }
+            }
+        case .failed(let detail):
+            failures.append(Issue(id: item.asset.id, name: item.asset.name, detail: detail))
+            if job.fromEditor { model.message = detail }
+        }
+    }
+
+    private func render(_ job: ExportJob, _ item: ExportJob.Item, model: AppModel) async throws -> (URL, [String]) {
+        let store = model.jobStore, asset = item.asset
+        let input = try await store.input(job, item, sourceRoot: model.library.root)
+        let output = try await store.stagedURL(job, item)
+        try Task.checkCancellation()
+        if let format = job.format.rendered {
+            let info = try await model.worker.prepareForExport(asset: asset)
+            if asset.isSigmaRAW {
+                // Sigma may reuse a resident session. Verify today's bytes even on a sealed-file resume.
+                try await store.validateOriginal(job, item, sourceRoot: model.library.root, expectedRevision: info.sourceRevision)
+            }
+            try Task.checkCancellation()
+            guard info.canExportFullResolution else { throw EditStorageError("Full-resolution export is unavailable for this source.") }
+            var document = try input.document(for: info)
+            if let previous = try await store.snapshot(job, item) {
+                guard previous.edits.assetID == asset.id, previous.edits.renderVersion == info.renderVersion else {
+                    throw EditStorageError("The export renderer or source changed.")
+                }
+                // Empty and legacy requests have no saved timestamp. Keep their first validated snapshot's timestamp.
+                switch input.content { case .empty, .legacy: document.updatedMs = previous.edits.document.updatedMs; case .current: break }
+            }
+            guard document.sourceRevision == info.sourceRevision else { throw EditStorageError("The export source changed.") }
+            document.recipe = try await model.worker.normalize(document.recipe)
+            let valid = try await model.worker.validateForExport(asset: asset, json: document.json)
+            let snapshot = NativeEdits(assetID: asset.id, renderVersion: info.renderVersion, document: valid, decoderIdentity: info.decoderIdentity)
+            try await store.bind(.init(edits: snapshot, width: info.width, height: info.height), job: job, item: item)
+            try Task.checkCancellation()
+            if let notes = try await store.verifiedStaged(job, item) { return (output, notes) }
+            let token = attempt
+            let context = ExportJobContext(id: item.id, directory: output.deletingLastPathComponent(), outputURL: output,
+                sourceRevision: info.sourceRevision, decoderIdentity: info.decoderIdentity, renderVersion: info.renderVersion) { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.attempt == token, self.activeItem == item.id, self.pauseReason == nil else { return }
+                        self.current = "\(item.asset.name): \(progress)"
+                    }
+                }
+            current = "Rendering \(asset.name)…"
+            let result = try await model.worker.export(asset: asset, settings: valid.recipe, format: format, options: job.options, job: context)
+            try await store.seal(job, item, staged: result.url, warnings: result.warnings)
+            return (output, result.warnings)
+        }
+        guard let format = job.format.original else { throw EditStorageError("Unsupported export format.") }
+        try await store.validateOriginal(job, item, sourceRoot: model.library.root)
+        if let notes = try await store.verifiedStaged(job, item) { return (output, notes) }
+        let notes = try await OriginalConversion.convert(source: asset.sourceURL(in: model.library.root), destination: output,
+                                                        format: format, options: job.originalOptions)
+        try await store.seal(job, item, staged: output, warnings: notes)
+        return (output, notes)
+    }
+
+    func pause(reason: String) {
+        guard let task, !cancelling, pauseReason == nil else { return }
+        pauseReason = reason
+        task.cancel()
+        owner?.worker.cancel()
+    }
+
+    private func discardPending(_ model: AppModel) async {
+        do {
+            if let pending { try await model.jobStore.discard(pending) }
+            pending = nil; pauseReason = nil; cancelled = true
+        } catch { pauseReason = error.localizedDescription; model.message = pauseReason }
+    }
+
+    func discardUnreadable(_ id: UUID, model: AppModel) {
+        guard task == nil, let problem = unreadable, problem.id == id else { return }
+        cancelling = true
+        task = Task {
+            do { try await model.jobStore.discard(problem); model.status = "Interrupted export discarded." }
+            catch { model.message = error.localizedDescription }
+            unreadable = nil; cancelling = false; task = nil
+            do { try await recover(model: model) } catch { model.message = error.localizedDescription }
         }
     }
 
     func cancel(resumePreview: Bool = false) {
-        guard let task else { return }
-        resumePreviewAfterCancel = resumePreview
         guard !cancelling else { return }
-        cancelling = true
-        task.cancel()
-        engine?.cancel()
+        resumePreviewAfterCancel = resumePreview
+        if let task {
+            cancelling = true; task.cancel(); owner?.worker.cancel()
+        } else if pending != nil, let model = owner {
+            cancelling = true
+            task = Task {
+                await discardPending(model)
+                cancelling = false; task = nil
+                model.status = pauseReason ?? "Export cancelled. \(outputs.count) saved."
+            }
+        }
     }
 }
 
@@ -169,7 +311,6 @@ struct BatchExportSheet: View {
     @State private var options = RenderExportOptions.load()
     @State private var originalOptions = OriginalConversionOptions.load()
     @State private var saveToFiles = false
-    @State private var appeared = false
     @Environment(\.dismiss) private var dismiss
 
     init(model: AppModel, assets: [ImportedAsset]) {
@@ -208,12 +349,10 @@ struct BatchExportSheet: View {
                 if batch.total > 0 {
                     Section("Progress") {
                         ProgressView(value: Double(batch.completed), total: Double(batch.total)) {
-                            Text(batch.current ?? (batch.cancelled ? "Cancelled" : "Finished"))
+                            Text(batch.pauseReason ?? batch.current ?? (batch.cancelled ? "Cancelled" : "Finished"))
+                                .accessibilityIdentifier("export.job.progress")
                         } currentValueLabel: { Text("\(batch.completed) of \(batch.total)") }
-                        if batch.task != nil {
-                            Button(batch.cancelling ? "Cancelling…" : "Cancel Export", role: .destructive) { batch.cancel(resumePreview: true) }
-                                .disabled(batch.cancelling)
-                        }
+                        ExportJobControls(batch: batch, model: model)
                     }
                 }
                 if batch.task == nil, !batch.outputs.isEmpty {
@@ -233,7 +372,6 @@ struct BatchExportSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() }.disabled(batch.task != nil) }
         }
-        .onAppear { if !appeared { appeared = true; batch.reset() } }
         .interactiveDismissDisabled(batch.task != nil)
         .sheet(isPresented: $saveToFiles) { BatchFilesPicker(urls: batch.outputs) }
     }

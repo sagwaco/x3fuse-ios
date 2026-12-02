@@ -145,14 +145,35 @@ pub(super) fn available() -> u64 {
     } // No production macOS/CLI budget or simulator physical-RAM override.
 }
 
-fn admit(required: u64, available: u64) -> Result<()> {
+fn admit(required: u64, live: u64, export_cap: Option<u64>) -> Result<()> {
+    // The caller's cap can restrict, but never replace, the existing live SFD gate.
+    let available = export_cap.map_or(live, |cap| live.min(cap));
     if available < required {
-        return Err(Error(X3F_ERR_UNSUPPORTED, format!("SFD merge needs {} MiB of available app memory; {} MiB available. Choose the middle exposure.", required.div_ceil(MIB), available / MIB)));
+        let (code, advice) = if export_cap.is_some() {
+            (
+                super::X3F_ERR_RESOURCE,
+                "Resume when more memory is available.",
+            )
+        } else {
+            (X3F_ERR_UNSUPPORTED, "Choose the middle exposure.")
+        };
+        return Err(Error(
+            code,
+            format!(
+                "SFD merge needs {} MiB of available app memory; {} MiB available. {advice}",
+                required.div_ceil(MIB),
+                available / MIB
+            ),
+        ));
     }
     Ok(())
 }
 
-pub(super) fn begin(path: &Path, cancel: &AtomicBool) -> Result<MutexGuard<'static, ()>> {
+pub(super) fn begin(
+    path: &Path,
+    cancel: &AtomicBool,
+    export_cap: Option<u64>,
+) -> Result<MutexGuard<'static, ()>> {
     check(cancel)?;
     let guard = MERGE.try_lock().map_err(|_| {
         Error(
@@ -162,7 +183,7 @@ pub(super) fn begin(path: &Path, cancel: &AtomicBool) -> Result<MutexGuard<'stat
     })?;
     let required = required_bytes(path)?;
     check(cancel)?;
-    admit(required, available())?;
+    admit(required, available(), export_cap)?;
     Ok(guard)
 }
 
@@ -250,8 +271,18 @@ mod tests {
 
     #[test]
     fn budget_is_fail_closed_at_boundary() {
-        assert!(admit(6 << 30, 0).is_err());
-        assert!(admit(6 << 30, (6 << 30) - 1).is_err());
-        assert!(admit(6 << 30, 6 << 30).is_ok());
+        let need = 6 << 30;
+        assert_eq!(admit(need, 0, None).unwrap_err().0, X3F_ERR_UNSUPPORTED);
+        assert!(admit(need, need - 1, None).is_err());
+        assert!(admit(need, need, None).is_ok());
+        assert_eq!(
+            admit(need, 0, Some(need)).unwrap_err().0,
+            crate::X3F_ERR_RESOURCE
+        );
+        assert_eq!(
+            admit(need, need, Some(need - 1)).unwrap_err().0,
+            crate::X3F_ERR_RESOURCE
+        );
+        assert!(admit(need, need, Some(need)).is_ok());
     }
 }

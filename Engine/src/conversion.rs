@@ -74,6 +74,17 @@ fn memory_estimate(
     Ok(required)
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn admit_original(required: u64, available: u64) -> Result<()> {
+    if available < required {
+        return Err(Error(
+            X3F_ERR_RESOURCE,
+            format!("Original Sigma conversion needs {} MiB of available app memory; {} MiB available. Resume when more memory is available.", required.div_ceil(MIB), available / MIB),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Profile {
@@ -227,15 +238,10 @@ fn convert_with(
     )?;
     #[cfg(target_os = "ios")]
     {
-        unsafe extern "C" {
-            fn os_proc_available_memory() -> usize;
-        }
-        // The simulator can report zero; the fixed input limits still apply.
-        let available = unsafe { os_proc_available_memory() } as u64;
-        if available != 0 && available < _estimate + (if jpeg { 64 } else { 128 }) * MIB {
-            return Err(invalid(
-                "Not enough available memory for original conversion",
-            ));
+        let available = sfd::available();
+        // Some simulators have no headroom measurement. On device, zero must pause the job.
+        if available != 0 || !cfg!(target_abi = "sim") {
+            admit_original(_estimate + (if jpeg { 64 } else { 128 }) * MIB, available)?;
         }
     }
     options.opcodes_dir = opcodes.filter(|_| dng && !recovery).map(Path::to_owned);
@@ -297,6 +303,18 @@ fn convert_with(
         Ok(())
     })?;
     Ok(warnings)
+}
+
+#[cfg(test)]
+#[test]
+fn original_memory_refusals_are_resumable() {
+    for available in [0, 128 * MIB - 1] {
+        assert!(matches!(
+            admit_original(128 * MIB, available),
+            Err(Error(X3F_ERR_RESOURCE, _))
+        ));
+    }
+    assert!(admit_original(128 * MIB, 128 * MIB).is_ok());
 }
 
 #[cfg(test)]

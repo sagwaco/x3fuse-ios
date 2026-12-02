@@ -9,7 +9,7 @@ impl std::ops::Deref for Pixels {
         }
     }
 }
-fn image(width: u32, height: u32) -> SceneLinearImage {
+pub(super) fn image(width: u32, height: u32) -> SceneLinearImage {
     SceneLinearImage {
         width,
         height,
@@ -30,6 +30,235 @@ fn image(width: u32, height: u32) -> SceneLinearImage {
         },
         color_mode_calibration: None,
     }
+}
+
+#[test]
+fn fast_export_budget_counts_every_padded_buffer_and_rejects_overflow() {
+    assert_eq!(
+        fast_rgb16_bytes(31, 73, 65_536, 127),
+        Some(31 * 73 * 6 + (BUFFERS as u64 + 1) * 65_536 + 127 * 64 + (4 << 20))
+    );
+    assert_eq!(fast_rgb16_bytes(u32::MAX, u32::MAX, 16, 0), None);
+    assert_eq!(fast_rgb16_bytes(1, 1, u64::MAX, 0), None);
+}
+
+#[test]
+#[ignore = "requires a supported GPU"]
+fn gpu_spooled_exact_parity() {
+    use std::io::Cursor;
+    let renderer = Renderer::new().unwrap();
+    let cancel = AtomicBool::new(false);
+    let profiles = CameraProfiles::default();
+    for (orientation, dng) in [(6, None), (7, Some(false))] {
+        let mut scene = image(257, 173);
+        scene.orientation = orientation;
+        for (i, rgb) in scene.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            rgb[0] -= 0.1;
+            rgb[2] = 0.8 + 2. * rgb[1];
+            if i == 257 * 172 {
+                rgb.fill(32.);
+            } // Whole-source peak outside crop/region.
+        }
+        let spool = bytemuck::cast_slice::<f32, u8>(&scene.data).to_vec();
+        let mut prepared = PreparedImage::new(scene, &cancel).unwrap();
+        if let Some(mono) = dng {
+            prepared = prepared.with_dng_source(mono);
+        }
+        let recipe = EditRecipe {
+            film: Some(FilmSettings {
+                halation: true,
+                grain: true,
+                halation_params: Some(HalationParams {
+                    boost_ev: 3.,
+                    protect_ev: 1.,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            rotation: 1,
+            straighten: 5.5,
+            pitch: -12.,
+            yaw: 9.,
+            crop: Some(Crop {
+                x: 0.05,
+                y: 0.09,
+                width: 0.91,
+                height: 0.86,
+            }),
+            sharpen: 20.,
+            texture: -10.,
+            white_balance_gains: Some([1.1, 1., 0.85]),
+            fill_light: if dng.is_none() { 0.6 } else { 0. },
+            denoise: 0,
+            seed: 17,
+            ..Default::default()
+        };
+        let options = RenderOptions {
+            region: Some(Crop {
+                x: 0.04,
+                y: 0.07,
+                width: 0.92,
+                height: 0.88,
+            }),
+            color_profile: ColorProfile::ProPhotoRgb,
+            ..Default::default()
+        };
+        let reference = renderer
+            .render_prepared(&prepared, &recipe, options, &cancel)
+            .unwrap();
+        prepared.release_gpu().unwrap();
+        prepared.image.data = vec![];
+        let (width, height) = (reference.width, reference.height);
+        let (mut next_x, mut next_y) = (0, 11);
+        let (mut column_seam, mut row_seam) = (false, false);
+        renderer
+            .render_spooled(
+                prepared.image(),
+                &mut Cursor::new(&spool),
+                &profiles,
+                dng,
+                &recipe,
+                options,
+                32 << 20,
+                next_y,
+                &cancel,
+                |x, y, w, h, rgb| {
+                    assert_eq!((next_x, next_y), (x, y));
+                    assert_eq!(rgb.len(), (w * h * 3) as usize);
+                    if x + w == width { assert_ne!(w % 16, 0, "exercise an unaligned final strip"); }
+                    for row in 0..h {
+                        let dst = ((y + row) * width + x) as usize * 3;
+                        let at = (row * w) as usize * 3;
+                        let expected = &reference.rgb16().unwrap()[dst..dst + w as usize * 3];
+                        assert_eq!(
+                            &rgb[at..at + w as usize * 3],
+                            expected,
+                            "EXIF {orientation} at ({x},{})",
+                            y + row
+                        );
+                    }
+                    column_seam |= x > 0;
+                    row_seam |= y > 11;
+                    next_x += w;
+                    if next_x == width {
+                        next_x = 0;
+                        next_y += h;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!((next_x, next_y), (0, height));
+        assert!(column_seam && row_seam, "must exercise both tile axes");
+    }
+}
+
+#[test]
+#[ignore = "requires a supported GPU"]
+fn gpu_spooled_budget_and_cancel() {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    // A virtual 100 MP native spool: count actual reads, never allocate its pixels.
+    struct Zeros {
+        cursor: Cursor<Vec<u8>>,
+        bytes: usize,
+        stop_after_admission: bool,
+    }
+    impl Read for Zeros {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            if self.stop_after_admission { return Err(std::io::Error::other("admitted")); }
+            bytes.fill(0);
+            self.bytes += bytes.len();
+            self.cursor
+                .set_position(self.cursor.position() + bytes.len() as u64);
+            Ok(bytes.len())
+        }
+    }
+    impl Seek for Zeros {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let pos = if pos == SeekFrom::End(0) {
+                SeekFrom::Start(12500 * 8000 * 12)
+            } else {
+                pos
+            };
+            self.cursor.seek(pos)
+        }
+    }
+    let mut source = Zeros {
+        cursor: Cursor::new(vec![]),
+        bytes: 0,
+        stop_after_admission: false,
+    };
+    let r = Renderer::new().unwrap();
+    let width = r.device.limits().max_texture_dimension_2d + 1;
+    assert_eq!(
+        r.source_texture_bytes(width, 3).unwrap(),
+        u64::from(width.div_ceil(2)) * 2 * 3 * 16
+    );
+    let cancel = AtomicBool::new(false);
+    let mut scene = image(1, 1);
+    scene.width = 12500;
+    scene.height = 8000;
+    scene.data.clear();
+    let recipe = EditRecipe {
+        film: None,
+        clarity: 50.,
+        denoise: 0,
+        ..Default::default()
+    };
+    let options = RenderOptions {
+        region: Some(Crop {
+            x: 0.34,
+            y: 0.45,
+            width: 0.08,
+            height: 0.09,
+        }),
+        ..Default::default()
+    };
+    let run = |budget, input: &mut Zeros, sink| {
+        r.render_spooled(
+            &scene,
+            input,
+            &CameraProfiles::default(),
+            Some(false),
+            &recipe,
+            options,
+            budget,
+            0,
+            &cancel,
+            sink,
+        )
+    };
+    let sink = |_, _, _, _, _: &[u16]| {
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    };
+    assert!(matches!(
+        run(5 << 20, &mut source, sink),
+        Err(RenderError::Resource(message)) if message.contains("75 px filter halo")
+            && message.contains("this job's budget is 5242880 bytes")
+    ));
+    assert_eq!(
+        source.bytes, 0,
+        "oversized filter footprint must fail before reading/uploading"
+    );
+    assert!(matches!(
+        run(32 << 20, &mut source, sink),
+        Err(RenderError::Cancelled)
+    ));
+    assert!(
+        source.bytes > 0 && source.bytes < 4 << 20,
+        "{} source bytes read",
+        source.bytes
+    );
+    // The default 100 MP film has a 608px halo. With padded readback even a
+    // one-pixel core exceeded this cap. Stop at the first native read after
+    // checking the entire layout and allocating the real working buffers.
+    cancel.store(false, Ordering::Relaxed);
+    source.stop_after_admission = true;
+    let result = r.render_spooled(&scene, &mut source, &CameraProfiles::default(), None,
+        &EditRecipe::default(), RenderOptions::default(), (256 << 20) - (128 << 10), 0,
+        &cancel, |_, _, _, _, _| panic!("admission probe should not render"));
+    assert!(matches!(result, Err(RenderError::Io(e)) if e.to_string() == "admitted"));
 }
 
 #[test]
@@ -1819,7 +2048,7 @@ fn spektrafilm_license_ships_unmodified() {
     for (shader, expected) in [
         (
             include_bytes!("render.wgsl").as_slice(),
-            "e67c902960812ef9e5776d78cbe761f4d2c584aa0dceec4b6a5bbf9f507c1fa1",
+            "f7eac26315ba68577df816441f03649a07bb78d4c974d350365fe7159704c8e9",
         ),
         (
             include_bytes!("gamut.wgsl").as_slice(),
@@ -3946,4 +4175,391 @@ fn white_balance_gain_recipes_round_trip_and_validate() {
         recipe.white_balance_gains = Some([value, 1., 1.]);
         assert!(recipe.validate().is_err());
     }
+}
+
+// Spill store and spilled GPU path checks.
+
+fn private_dir(name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("x3fuse-spill-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    dir
+}
+
+fn entries(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    names
+}
+
+fn io_kind(result: Result<(), RenderError>) -> std::io::ErrorKind {
+    match result {
+        Err(RenderError::Io(e)) => e.kind(),
+        other => panic!("expected an I/O error, got {other:?}"),
+    }
+}
+
+#[test]
+fn spill_store_requires_a_private_directory_and_leaves_no_name() {
+    use spill_store::SpillStore;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = private_dir("private");
+    std::fs::write(dir.join("foreign"), b"keep").unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let mut store = SpillStore::new(&dir, 3, 2, 2).unwrap();
+    assert_eq!(entries(&dir), ["foreign"], "spill file must be unlinked at once");
+    let meta = store.file_mut().metadata().unwrap();
+    assert_eq!((meta.nlink(), meta.mode() & 0o777), (0, 0o600));
+    drop(store);
+
+    let link = dir.with_extension("link");
+    let _ = std::fs::remove_file(&link);
+    symlink(&dir, &link).unwrap();
+    assert!(matches!(SpillStore::new(&link, 1, 1, 1), Err(RenderError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied));
+    std::fs::remove_file(&link).unwrap();
+    for mode in [0o755, 0o710, 0o701] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(matches!(SpillStore::new(&dir, 1, 1, 1), Err(RenderError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied), "{mode:o}");
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(SpillStore::new(&dir.join("missing"), 1, 1, 1).is_err());
+    assert!(SpillStore::new(&dir.join("foreign"), 1, 1, 1).is_err(), "a file is not a directory");
+
+    // Planted names (symlinks to a foreign file) are never followed, replaced or removed.
+    let target = dir.join("foreign");
+    let planted: Vec<_> = (0..4096)
+        .map(|id| dir.join(format!(".x3fuse-spill-{}-{id}", std::process::id())))
+        .collect();
+    for path in &planted { symlink(&target, path).unwrap(); }
+    // This process has made far fewer than 4032 stores, so every attempt collides.
+    assert!(matches!(SpillStore::new(&dir, 1, 1, 1), Err(RenderError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists));
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    assert!(planted.iter().all(|p| std::fs::symlink_metadata(p).unwrap().file_type().is_symlink()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn spill_store_checks_extent_and_address_overflow() {
+    use spill_store::SpillStore;
+    use std::io::ErrorKind::InvalidInput;
+    assert_eq!(SpillStore::bytes(3, 5, 2).unwrap(), 3 * 5 * 16 * 2);
+    for (w, h, slots) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (1, 1, 65)] {
+        assert_eq!(SpillStore::bytes(w, h, slots).unwrap_err().kind(), InvalidInput);
+    }
+    // 2^32 * 2^32 * 16 bytes exceeds off_t; so does 2^62 bytes in two slots.
+    assert!(SpillStore::bytes(u32::MAX, u32::MAX, 1).is_err());
+    assert!(SpillStore::bytes(1 << 31, 1 << 27, 2).is_err());
+    assert_eq!(SpillStore::bytes(1 << 31, 1 << 27, 1).unwrap(), 1 << 62);
+
+    let dir = private_dir("bounds");
+    assert!(SpillStore::new(&dir, u32::MAX, u32::MAX, 1).is_err());
+    let cancel = AtomicBool::new(false);
+    let mut store = SpillStore::new(&dir, 5, 4, 2).unwrap();
+    let px = [[1f32; 4]; 4];
+    let mut out = [[0f32; 4]; 4];
+    for (slot, x, y, w, h) in [(2, 0, 0, 1, 1), (0, 0, 0, 0, 1), (0, 0, 0, 6, 1), (0, 4, 3, 2, 1),
+        (0, u32::MAX, 0, 2, 1), (0, 0, u32::MAX, 1, 2)] {
+        assert_eq!(io_kind(store.begin_write(slot, x, y, w, h)), InvalidInput, "{slot} {x} {y} {w} {h}");
+    }
+    store.begin_write(0, 1, 1, 4, 2).unwrap();
+    // Outside the declared domain, wrong slot, and length mismatch.
+    assert_eq!(io_kind(store.write(0, 0, 1, 2, 2, &px, &cancel)), InvalidInput);
+    assert_eq!(io_kind(store.write(1, 1, 1, 2, 2, &px, &cancel)), InvalidInput);
+    assert_eq!(io_kind(store.write(0, 1, 1, 2, 1, &px, &cancel)), InvalidInput);
+    assert_eq!(io_kind(store.write(0, u32::MAX, 1, 2, 2, &px, &cancel)), InvalidInput);
+    assert_eq!(io_kind(store.read(0, 1, 1, 2, 2, &mut out[..3], &cancel)), InvalidInput);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn spill_store_reads_exact_rgba32f_only_after_raster_coverage() {
+    use spill_store::SpillStore;
+    use std::io::ErrorKind::{InvalidInput, UnexpectedEof};
+    let dir = private_dir("coverage");
+    let cancel = AtomicBool::new(false);
+    let mut store = SpillStore::new(&dir, 7, 5, 2).unwrap();
+    let value = |x: u32, y: u32| {
+        let i = (y * 7 + x) as f32;
+        [i, -i - 0.5, f32::from_bits(0x7fc0_0001 + x), f32::from_bits(0x8000_0000 | y)]
+    };
+    let tile = |x: u32, y: u32, w: u32, h: u32| -> Vec<[f32; 4]> {
+        (y..y + h).flat_map(|row| (x..x + w).map(move |col| value(col, row))).collect()
+    };
+    let mut out = vec![[0f32; 4]; 6 * 4];
+    // Domain (1,1) 6x4 in two bands of height 2, nonaligned widths 4 + 2.
+    store.begin_write(1, 1, 1, 6, 4).unwrap();
+    assert_eq!(io_kind(store.read(1, 1, 1, 1, 1, &mut out[..1], &cancel)), UnexpectedEof);
+    // Holes and out-of-order tiles never count as coverage.
+    assert_eq!(io_kind(store.write(1, 5, 1, 2, 2, &tile(5, 1, 2, 2), &cancel)), InvalidInput);
+    assert_eq!(io_kind(store.write(1, 1, 3, 4, 2, &tile(1, 3, 4, 2), &cancel)), InvalidInput);
+    store.write(1, 1, 1, 4, 2, &tile(1, 1, 4, 2), &cancel).unwrap();
+    assert_eq!(io_kind(store.write(1, 5, 1, 2, 1, &tile(5, 1, 2, 1), &cancel)), InvalidInput, "band height");
+    assert_eq!(io_kind(store.write(1, 1, 1, 4, 2, &tile(1, 1, 4, 2), &cancel)), InvalidInput, "repeat");
+    // Cancellation leaves coverage unchanged so the same tile can be repeated.
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(store.write(1, 5, 1, 2, 2, &tile(5, 1, 2, 2), &cancel), Err(RenderError::Cancelled)));
+    cancel.store(false, Ordering::Relaxed);
+    store.write(1, 5, 1, 2, 2, &tile(5, 1, 2, 2), &cancel).unwrap();
+    assert_eq!(io_kind(store.read(1, 1, 1, 1, 1, &mut out[..1], &cancel)), UnexpectedEof, "half pass");
+    store.write(1, 1, 3, 6, 2, &tile(1, 3, 6, 2), &cancel).unwrap();
+    // Complete: every component, including .w and NaN payloads, round-trips bit for bit.
+    store.read(1, 1, 1, 6, 4, &mut out, &cancel).unwrap();
+    let bits = |p: &[[f32; 4]]| p.iter().flatten().map(|c| c.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&out), bits(&tile(1, 1, 6, 4)));
+    store.read(1, 4, 2, 3, 2, &mut out[..6], &cancel).unwrap();
+    assert_eq!(bits(&out[..6]), bits(&tile(4, 2, 3, 2)));
+    assert_eq!(io_kind(store.read(1, 0, 0, 1, 1, &mut out[..1], &cancel)), InvalidInput, "outside domain");
+    assert_eq!(io_kind(store.read(0, 1, 1, 1, 1, &mut out[..1], &cancel)), InvalidInput, "other slot unset");
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(store.read(1, 1, 1, 6, 4, &mut out, &cancel), Err(RenderError::Cancelled)));
+    cancel.store(false, Ordering::Relaxed);
+
+    // begin_write is the reset: a new producer invalidates the old pass, including
+    // a smaller domain whose stale neighbors still hold earlier data.
+    store.begin_write(1, 1, 1, 6, 4).unwrap();
+    assert_eq!(io_kind(store.read(1, 1, 1, 1, 1, &mut out[..1], &cancel)), UnexpectedEof);
+    store.begin_write(1, 0, 0, 2, 2).unwrap();
+    store.write(1, 0, 0, 2, 2, &tile(0, 0, 2, 2), &cancel).unwrap();
+    assert_eq!(io_kind(store.read(1, 1, 1, 2, 1, &mut out[..2], &cancel)), InvalidInput, "stale area");
+    // Vertical-blur order: one band of full height, column strips left to right.
+    store.begin_write(1, 0, 0, 7, 5).unwrap();
+    for (x, w) in [(0, 3), (3, 3), (6, 1)] {
+        store.write(1, x, 0, w, 5, &tile(x, 0, w, 5), &cancel).unwrap();
+    }
+    let mut all = vec![[0f32; 4]; 35];
+    store.read(1, 0, 0, 7, 5, &mut all, &cancel).unwrap();
+    assert_eq!(bits(&all), bits(&tile(0, 0, 7, 5)));
+
+    // Short reads surface as UnexpectedEof, never as zeros.
+    store.begin_write(0, 0, 0, 7, 5).unwrap();
+    store.write(0, 0, 0, 7, 5, &tile(0, 0, 7, 5), &cancel).unwrap();
+    store.file_mut().set_len(7 * 5 * 16 - 1).unwrap();
+    assert_eq!(io_kind(store.read(0, 6, 4, 1, 1, &mut out[..1], &cancel)), UnexpectedEof);
+    // Write errors keep their OS error (as ENOSPC would) and commit no coverage.
+    let readonly = dir.join("readonly");
+    std::fs::write(&readonly, b"").unwrap();
+    *store.file_mut() = std::fs::File::open(&readonly).unwrap();
+    store.begin_write(1, 0, 0, 7, 5).unwrap();
+    match store.write(1, 0, 0, 7, 5, &tile(0, 0, 7, 5), &cancel) {
+        Err(RenderError::Io(e)) => assert_eq!(e.raw_os_error(), Some(9), "EBADF"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(io_kind(store.read(1, 0, 0, 1, 1, &mut out[..1], &cancel)), UnexpectedEof);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Counts native spool bytes read, so tests can prove when reads happen.
+struct CountingSpool<'a> {
+    cursor: std::io::Cursor<&'a [u8]>,
+    read: std::rc::Rc<std::cell::Cell<usize>>,
+}
+impl std::io::Read for CountingSpool<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.cursor.read(buf)?;
+        self.read.set(self.read.get() + n);
+        Ok(n)
+    }
+}
+impl std::io::Seek for CountingSpool<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.cursor.seek(pos)
+    }
+}
+
+/// A film, halation, grain and perspective edit whose halo forces narrow cores.
+fn spill_recipe(dng: Option<bool>) -> (EditRecipe, RenderOptions) {
+    let recipe = EditRecipe {
+        film: Some(FilmSettings {
+            halation: true,
+            grain: true,
+            halation_params: Some(HalationParams { boost_ev: 3., protect_ev: 1., ..Default::default() }),
+            ..Default::default()
+        }),
+        rotation: 1,
+        straighten: 5.5,
+        pitch: -12.,
+        yaw: 9.,
+        crop: Some(Crop { x: 0.05, y: 0.09, width: 0.91, height: 0.86 }),
+        sharpen: 20.,
+        texture: -10.,
+        white_balance_gains: Some([1.1, 1., 0.85]),
+        fill_light: if dng.is_none() { 0.6 } else { 0. },
+        denoise: 0,
+        seed: 17,
+        ..Default::default()
+    };
+    let options = RenderOptions {
+        region: Some(Crop { x: 0.04, y: 0.07, width: 0.92, height: 0.88 }),
+        color_profile: ColorProfile::ProPhotoRgb,
+        ..Default::default()
+    };
+    (recipe, options)
+}
+
+/// A scene with a whole-source peak outside the crop and region, its native spool,
+/// and the ordinary full-memory GPU reference render.
+fn spill_reference(renderer: &Renderer, width: u32, height: u32, orientation: u16, dng: Option<bool>)
+    -> (SceneLinearImage, Vec<u8>, RenderedImage) {
+    let cancel = AtomicBool::new(false);
+    let (recipe, options) = spill_recipe(dng);
+    let mut scene = image(width, height);
+    scene.orientation = orientation;
+    let peak = (width * (height - 1)) as usize;
+    for (i, rgb) in scene.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        rgb[0] -= 0.1;
+        rgb[2] = 0.8 + 2. * rgb[1];
+        if i == peak { rgb.fill(32.); }
+    }
+    let spool = bytemuck::cast_slice::<f32, u8>(&scene.data).to_vec();
+    let mut prepared = PreparedImage::new(scene, &cancel).unwrap();
+    if let Some(mono) = dng { prepared = prepared.with_dng_source(mono); }
+    let reference = renderer.render_prepared(&prepared, &recipe, options, &cancel).unwrap();
+    prepared.release_gpu().unwrap();
+    prepared.image.data = vec![];
+    (prepared.image, spool, reference)
+}
+
+struct SpillRun {
+    preflights: Vec<u64>,
+    split_passes: u64,
+    tiles: usize,
+    pixels: u64,
+    column_seam: bool,
+    row_seam: bool,
+    unaligned_strip: bool,
+}
+
+/// Run the scratch path and compare every delivered tile with `reference`.
+#[allow(clippy::too_many_arguments)]
+fn spill_run(renderer: &Renderer, scene: &SceneLinearImage, spool: &[u8], reference: &RenderedImage,
+    dng: Option<bool>, budget: u64, start_row: u32, dir: &std::path::Path) -> SpillRun {
+    let cancel = AtomicBool::new(false);
+    let (recipe, options) = spill_recipe(dng);
+    let read = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut source = CountingSpool { cursor: std::io::Cursor::new(spool), read: read.clone() };
+    let (width, height) = (reference.width, reference.height);
+    let expected = reference.rgb16().unwrap();
+    let preflights = std::cell::RefCell::new(vec![]);
+    let mut run = SpillRun { preflights: vec![], split_passes: 0, tiles: 0, pixels: 0, column_seam: false, row_seam: false, unaligned_strip: false };
+    let (mut next_x, mut next_y) = (0, start_row);
+    let splits = spill_store::SPLIT_PASSES.with(std::cell::Cell::get);
+    renderer.render_spooled_with_scratch(
+        scene, &mut source, &CameraProfiles::default(), dng, &recipe, options, budget, start_row, dir,
+        |bytes| {
+            assert_eq!(read.get(), 0, "preflight must precede every source read");
+            assert!(bytes > 0 && entries(dir).is_empty());
+            preflights.borrow_mut().push(bytes);
+            Ok(())
+        },
+        &cancel,
+        |x, y, w, h, rgb| {
+            assert_eq!(preflights.borrow().len(), 1, "a tile without the spill route");
+            assert!(entries(dir).is_empty(), "spill store must stay unlinked");
+            assert_eq!((next_x, next_y), (x, y));
+            assert_eq!(rgb.len(), (w * h * 3) as usize);
+            for row in 0..h {
+                let dst = ((y + row) * width + x) as usize * 3;
+                let at = (row * w) as usize * 3;
+                assert_eq!(&rgb[at..at + w as usize * 3], &expected[dst..dst + w as usize * 3],
+                    "{width}x{height} row {} from x {x}", y + row);
+            }
+            run.tiles += 1;
+            run.pixels += u64::from(w * h);
+            run.column_seam |= x > 0;
+            run.row_seam |= y > start_row;
+            run.unaligned_strip |= x + w == width && x > 0 && w % 16 != 0;
+            next_x += w;
+            if next_x == width { next_x = 0; next_y += h; }
+            Ok(())
+        },
+    ).unwrap();
+    assert_eq!((next_x, next_y), (0, height));
+    run.preflights = preflights.into_inner();
+    run.split_passes = spill_store::SPLIT_PASSES.with(std::cell::Cell::get) - splits;
+    assert_eq!(run.pixels, u64::from(width) * u64::from(height - start_row));
+    assert!(entries(dir).is_empty());
+    run
+}
+
+/// Positive parity needs a real image: varied, unclipped and touched by every effect.
+fn assert_textured(reference: &RenderedImage) {
+    let rgb = reference.rgb16().unwrap();
+    let distinct: std::collections::BTreeSet<_> = rgb.as_chunks::<3>().0.iter().take(1 << 16).collect();
+    assert!(distinct.len() > 256, "reference too flat for parity: {} colors", distinct.len());
+    assert!(rgb.iter().any(|&c| c > 0 && c < u16::MAX));
+}
+
+// Just above the fixed tables: the 60 px halo forces narrow cores, so the job spills.
+const SPILL_BUDGET: u64 = 32 << 20;
+
+#[test]
+#[ignore = "requires a supported GPU"]
+fn gpu_spill_matches_full_gpu_with_seams_and_restart() {
+    let renderer = Renderer::new().unwrap();
+    let dir = private_dir("gpu-parity");
+    // Small frame: inner tile seams. Wide frame: outer block seams past 1024 px.
+    // Budgets just above the fixed tables; the preflight count proves the spill route.
+    for (width, height, orientation, dng, budget) in [(257, 173, 6, None, 32 << 20), (1709, 1451, 7, Some(false), 40 << 20)] {
+        let (scene, spool, reference) = spill_reference(&renderer, width, height, orientation, dng);
+        assert_textured(&reference);
+        if width > 1024 { assert!(reference.width > 1024 && reference.height > 1024, "outer block seams"); }
+        let full = spill_run(&renderer, &scene, &spool, &reference, dng, budget, 0, &dir);
+        assert_eq!(full.preflights.len(), 1);
+        // A frame within one outer block arrives whole; inner seams stay inside the store.
+        if width > 1024 {
+            assert!(full.tiles > 1 && full.column_seam && full.row_seam, "{width}x{height}: both block axes");
+            assert!(full.unaligned_strip, "{width}x{height}: unaligned final strip");
+            // Inner tiles must really split a pass rectangle, not only outer blocks.
+            assert!(full.split_passes > 0, "{width}x{height}: no pass split into inner tiles");
+        }
+        // Restart mid-frame from a row that is not a tile boundary.
+        let start = reference.height / 2 + 3;
+        let resumed = spill_run(&renderer, &scene, &spool, &reference, dng, budget, start, &dir);
+        assert_eq!(resumed.preflights.len(), 1);
+        assert!(resumed.pixels > 0);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires a supported GPU"]
+fn gpu_spill_preflight_denial_and_cancellation_leave_nothing() {
+    let renderer = Renderer::new().unwrap();
+    let dir = private_dir("gpu-deny");
+    let (scene, spool, _) = spill_reference(&renderer, 257, 173, 6, None);
+    let (recipe, options) = spill_recipe(None);
+    let read = std::rc::Rc::new(std::cell::Cell::new(0));
+    let cancel = AtomicBool::new(false);
+    let mut asked = 0;
+    let mut source = CountingSpool { cursor: std::io::Cursor::new(&spool), read: read.clone() };
+    let result = renderer.render_spooled_with_scratch(&scene, &mut source, &CameraProfiles::default(), None,
+        &recipe, options, SPILL_BUDGET, 0, &dir,
+        |bytes| { asked += 1; Err(RenderError::Resource(format!("disk full for {bytes}"))) },
+        &cancel, |_, _, _, _, _| panic!("denied spill must not render"));
+    assert!(matches!(result, Err(RenderError::Resource(m)) if m.starts_with("disk full")), "{asked}");
+    assert_eq!(asked, 1);
+    assert_eq!(read.get(), 0, "denial must precede every source read");
+    assert!(entries(&dir).is_empty());
+
+    // Cancel while the disk check runs: no read, no tile.
+    let result = renderer.render_spooled_with_scratch(&scene, &mut source, &CameraProfiles::default(), None,
+        &recipe, options, SPILL_BUDGET, 0, &dir, |_| { cancel.store(true, Ordering::Relaxed); Ok(()) },
+        &cancel, |_, _, _, _, _| panic!("cancelled spill must not render"));
+    assert!(matches!(result, Err(RenderError::Cancelled)), "{result:?}");
+    assert_eq!(read.get(), 0);
+    cancel.store(false, Ordering::Relaxed);
+
+    // Cancel mid-frame from the first of many outer blocks: no further tile, no name left.
+    let (scene, spool, _) = spill_reference(&renderer, 1709, 1451, 7, Some(false));
+    let (recipe, options) = spill_recipe(Some(false));
+    let mut tiles = 0;
+    let mut source = CountingSpool { cursor: std::io::Cursor::new(&spool), read: read.clone() };
+    let result = renderer.render_spooled_with_scratch(&scene, &mut source, &CameraProfiles::default(), Some(false),
+        &recipe, options, 40 << 20, 0, &dir, |_| Ok(()), &cancel,
+        |_, _, _, _, _| { tiles += 1; cancel.store(true, Ordering::Relaxed); Ok(()) });
+    assert!(matches!(result, Err(RenderError::Cancelled)), "{result:?}");
+    assert_eq!(tiles, 1);
+    assert!(entries(&dir).is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -9,11 +9,11 @@ The original DNG is copied into a unique asset directory and is never changed.
 ## Supported subset
 
 - Classic TIFF DNG version 1.0 through 1.7, with one full-resolution CFA or LinearRaw IFD.
-- At most 100,000,000 stored and logical source pixels for editing and full-resolution export, subject to available process memory. The renderer splits oversized dimensions across GPU texture pages and checks that the device can hold the page layout before full decode.
+- At most 100,000,000 stored and logical source pixels for editing and full-resolution export, subject to available process memory. The in-memory renderer checks its GPU page layout before full decode. Disk-backed rendering needs only the source window for the current tile.
 - A valid ActiveArea, or the stored rectangle when ActiveArea is absent. Integer DefaultCrop origin and size must fit inside that area. Missing DefaultCrop is accepted only with zero active origin. The validated default crop defines the original editing frame.
 - A valid RAW IFD DefaultUserCrop is the initial **editable** crop. Its normalized top, left, bottom and right refer to the decoded DefaultCrop before EXIF orientation. An absent or full-frame tag leaves the image uncropped. Full frame removes the user crop; Reset restores it. Malformed rectangles, non-unit DefaultScale and ambiguous geometry are still rejected.
 - White balance defaults to As Shot. Presets and custom temperature (2000 to 50000 K) and tint (-150 to +150) use CIRAWFilter for both DNG and native camera RAW. Presets set absolute Kelvin and zero tint; As Shot restores the decoder's own neutral, including its tint. Camera gains, explicit demosaic modes, Sigma profiles, sensor monochrome, RAW denoise and fill light remain unsupported on Apple RAW. Ordinary ImageIO photos do not have RAW white balance.
-- JPEG and 16-bit TIFF use a full decode of the original, even when resizing the export. If memory is insufficient, the export fails without substituting a proxy. For any reduced editing source the editor also offers a separate sRGB preview JPEG (at most 1536 pixels on its long edge). DNG conversion export and desktop sidecar exchange remain unavailable for DNG inputs.
+- JPEG and 16-bit TIFF use native-resolution source pixels, even when resizing the export. Eligible inputs can be prepared in bands. If the exact decoder still needs more memory, the job pauses without substituting a proxy. For any reduced editing source the editor also offers a separate sRGB preview JPEG (at most 1536 pixels on its long edge). DNG conversion export and desktop sidecar exchange remain unavailable for DNG inputs.
 
 Geometry is read from the actual RAW IFD with a bounded TIFF parser. For
 DefaultUserCrop it accepts both unsigned rational coordinates and the four
@@ -58,12 +58,16 @@ fit discards it; zoom never writes to the recipe or changes the histogram.
 
 Full export releases the preview before decoding and verifies source hash,
 decoder identity and original dimensions. The full session is released on
-success or failure. The decode budget reserves 128 MiB plus 16 bytes per stored
+success or failure. The in-memory path reserves 128 MiB plus 16 bytes per stored
 pixel and 48 per output pixel. For an uncropped 100 MP file that requires about
 6.1 GiB of **available process memory**, not installed RAM. Render and encode
 also check remaining headroom. Core Image's internal allocations vary by
 camera and device; 100 MP is a supported size, not a memory guarantee.
-See the [low-memory export plan](LOW_MEMORY_EXPORTS.md) for the proposed disk-backed path.
+When this path does not fit, X3Fuse can decode supported RGB TIFF and LinearRaw
+layouts in bands, write scene-linear floats to disk and render only the source
+window each tile needs. Opaque camera decoders, including Bayer DNG, retain
+the full native decode guard. See [bounded export coverage](LOW_MEMORY_EXPORTS.md)
+for exact layouts, resume semantics and the outstanding physical-device gate.
 
 To exercise exact 100 MP JPEG and TIFF exports in the simulator, set
 `TEST_RUNNER_X3FUSE_TEST_100MP=1` when running `ImageSourceTests`. The test

@@ -33,7 +33,7 @@ The iOS 18.6 phone and tablet simulators exported the Leica at 5200×7864 and
 a synthetic 100 MP DNG at 12500×8000, respectively, to JPEG and 16-bit TIFF.
 The iOS 26 simulator also checked rotated native-resolution export pixels
 against a test pattern. These are correctness checks, not physical-device
-memory or speed measurements. See [device checks](DEVICE_CHECK.md).
+memory or speed measurements. The later [bounded-export results](LOW_MEMORY_EXPORTS.md#what-was-verified) compare both paths on a 100 MP DNG and panorama at a 1 GiB worker ceiling; the [physical-device check](DEVICE_CHECK.md) remains separate.
 
 ## Fixture matrix
 

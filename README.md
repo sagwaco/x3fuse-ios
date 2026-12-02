@@ -157,8 +157,10 @@ corrections where supported; full desktop ExifTool metadata transfer is not incl
 
 Exports have unique names in **Files → On My iPhone/iPad → X3Fuse → Exports**.
 Use Share, Save to Files, or Save to Photos (a new asset, never a replacement).
-Keep the app in the foreground while processing. Cancelling a batch preserves
-files that finished and does not publish the interrupted file. On a recipe
+For large rendered exports, X3Fuse can trade temporary disk space for RAM
+without changing the image size or quality. Keep the app in the foreground to
+make progress. A paused job can be resumed after freeing space or relaunching;
+cancelling it keeps finished files and never publishes a partial. On a recipe
 conflict, the app offers retry or recovery into a separate copy instead of
 overwriting the stored recipe.
 
@@ -169,7 +171,7 @@ texture. Direct GPU presentation remains a measured follow-up, not a current cla
 ## Engine and checks
 
 `Engine/` owns the C ABI, cancellation, sessions, and export publication.
-`Vendor/x3f-render` is an unchanged, pinned renderer snapshot; see
+`Vendor/x3f-render` is the pinned renderer with local iOS export changes; see
 [provenance](Vendor/README.md). Replace this snapshot with a shared versioned
 package when the required renderer revision is published. `x3f-core` is pinned to
 0.4.0. No local checkout outside this repository is required.
@@ -235,8 +237,9 @@ the Tauri desktop application. In particular:
   to a validated decoder/OS identity; when an old recipe cannot be reopened,
   **Edit a New Copy** retains the original asset and saved recipe.
 - Apple RAW and ImageIO sources up to **100,000,000 stored pixels** can export
-  full-resolution JPEG or 16-bit TIFF from the original when enough process
-  memory is available. Images wider or taller than one GPU texture are paged.
+  full-resolution JPEG or 16-bit TIFF from the original. Eligible RGB TIFFs
+  and linear DNGs decode in bands when RAM is tight; other RAWs can still
+  need a full native decode. See [low-memory export limits](docs/LOW_MEMORY_EXPORTS.md).
   For a reduced preview, **Preview JPEG** is a separate, smaller export (up
   to 1536 pixels on its long edge), never an automatic substitute for full
   resolution. See [DNG details](docs/APPLE_RAW.md).

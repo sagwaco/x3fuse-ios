@@ -4,13 +4,17 @@
 //! recovery on, the recipe denoise, the camera calibration from the file, and
 //! `Renderer::render_prepared`. Apple RAW supplies validated decoded RGB.
 mod apple_raw;
+mod bounded_codec;
+pub mod bounded_export;
 pub mod conversion;
 mod edits;
 mod picker;
 pub use picker::x3f_session_pick_wb;
 pub mod rendered_output;
 mod sfd;
-pub use apple_raw::x3f_session_open_apple_raw;
+pub mod sigma_export;
+pub use apple_raw::{x3f_session_open_apple_metadata, x3f_session_open_apple_raw};
+pub use bounded_export::{x3f_session_bounded_preflight, x3f_session_export_bounded};
 pub use edits::Document;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -41,6 +45,8 @@ pub const X3F_ERR_IO: i32 = 5;
 pub const X3F_ERR_INTERNAL: i32 = 6;
 pub const X3F_ERR_EXISTS: i32 = 7;
 pub const X3F_ERR_CONFLICT: i32 = 8;
+pub const X3F_ERR_RESOURCE: i32 = 9;
+pub const X3F_ERR_STORAGE: i32 = 10;
 
 #[derive(Debug)]
 pub struct Error(i32, String);
@@ -55,7 +61,14 @@ impl From<RenderError> for Error {
             RenderError::Invalid(_) => X3F_ERR_INVALID,
             RenderError::Gpu(_) => X3F_ERR_GPU,
             RenderError::Cancelled => X3F_ERR_CANCELLED,
-            RenderError::Io(_) => X3F_ERR_IO,
+            RenderError::Io(e) => return e.into(),
+            RenderError::Resource(_) => X3F_ERR_RESOURCE,
+            RenderError::Image(image::ImageError::IoError(e)) => return e.into(),
+            RenderError::Image(image::ImageError::Limits(ref e))
+                if matches!(e.kind(), image::error::LimitErrorKind::InsufficientMemory) =>
+            {
+                X3F_ERR_RESOURCE
+            }
             RenderError::Image(_) => X3F_ERR_INTERNAL,
         };
         Self(code, e.to_string())
@@ -66,6 +79,7 @@ impl From<x3f_core::Error> for Error {
         let code = match e {
             x3f_core::Error::Cancelled => X3F_ERR_CANCELLED,
             x3f_core::Error::Gpu(_) => X3F_ERR_GPU,
+            x3f_core::Error::Io { source, .. } => return source.into(),
             x3f_core::Error::OpenInput { .. } => X3F_ERR_IO,
             _ => X3F_ERR_INVALID,
         };
@@ -74,7 +88,16 @@ impl From<x3f_core::Error> for Error {
 }
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Self(X3F_ERR_IO, e.to_string())
+        let code = match e.kind() {
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => X3F_ERR_STORAGE,
+            std::io::ErrorKind::OutOfMemory => X3F_ERR_RESOURCE,
+            _ => X3F_ERR_IO,
+        };
+        if code == X3F_ERR_STORAGE {
+            Self(code, "Export storage was exhausted. Free additional space on the output and job volumes, then resume.".into())
+        } else {
+            Self(code, e.to_string())
+        }
     }
 }
 
@@ -90,6 +113,52 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 /// call makes a new one, as after a device loss in the background.
 static RENDERER: Mutex<Option<Arc<Renderer>>> = Mutex::new(None);
 
+#[no_mangle]
+pub extern "C" fn x3f_renderer_release_caches() {
+    if let Ok(mut slot) = RENDERER.lock() {
+        *slot = None;
+    }
+}
+
+/// # Safety
+/// See the public header. The session, recipe string and token are borrowed synchronously.
+#[no_mangle]
+pub unsafe extern "C" fn x3f_session_prepare_sigma_export(
+    s: *mut X3fSession,
+    recipe_json: *const c_char,
+    available_bytes: u64,
+    cancel: *const X3fCancel,
+    error: *mut *mut c_char,
+) -> i32 {
+    ffi(error, || {
+        let none = AtomicBool::new(false);
+        let cancel = token(cancel, &none);
+        check(cancel)?;
+        let mut s = session(s)?;
+        if !matches!(s.kind, Kind::X3f | Kind::X3i) {
+            return Err(Error(
+                X3F_ERR_UNSUPPORTED,
+                "Native preparation requires a Sigma RAW source".into(),
+            ));
+        }
+        let recipe = s.recipe(unsafe { text(recipe_json, "recipe_json")? })?;
+        if available_bytes == 0 {
+            return Err(Error(
+                X3F_ERR_RESOURCE,
+                "No available memory for Sigma export".into(),
+            ));
+        }
+        s.check_source(cancel)?;
+        s.select_scene(&recipe, Some(available_bytes), cancel)?;
+        // A reused scene may carry the editor's full texture. Retain only its native pixels.
+        if let Some(scene) = &s.prepared {
+            scene.release_gpu()?;
+        }
+        x3f_renderer_release_caches();
+        Ok(())
+    })
+}
+
 fn renderer() -> Result<Arc<Renderer>> {
     let mut slot = RENDERER
         .lock()
@@ -101,10 +170,8 @@ fn renderer() -> Result<Arc<Renderer>> {
 }
 
 fn forget_renderer_on_gpu_error<T>(result: Result<T>) -> Result<T> {
-    if matches!(result, Err(Error(X3F_ERR_GPU, _))) {
-        if let Ok(mut slot) = RENDERER.lock() {
-            *slot = None;
-        }
+    if matches!(result, Err(Error(X3F_ERR_GPU | X3F_ERR_RESOURCE, _))) {
+        x3f_renderer_release_caches();
     }
     result
 }
@@ -137,7 +204,7 @@ pub fn source_kind(path: &Path) -> Result<Kind> {
 fn sha256(path: &Path, cancel: &AtomicBool) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut digest = Sha256::new();
-    let mut bytes = vec![0; 1 << 20];
+    let mut bytes = [0u8; 32 * 1024];
     loop {
         check(cancel)?;
         let n = file.read(&mut bytes)?;
@@ -165,6 +232,7 @@ pub struct Session {
     as_shot: (f32, f32),
     /// Absolute WB already baked into Apple RAW pixels; None means original as-shot.
     prepared_apple_wb: Option<(f32, f32)>,
+    apple_orientation: Option<u16>,
     /// None after a failed or cancelled preparation. The next render retries.
     prepared: Option<PreparedImage>,
     prepared_key: String,
@@ -181,9 +249,12 @@ struct Stamp(u64, i64, i64, u64, u64, i64, i64);
 
 impl Stamp {
     fn read(path: &Path) -> Result<Self> {
+        Ok(Self::from_metadata(&fs::metadata(path)?))
+    }
+
+    fn from_metadata(m: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
-        let m = fs::metadata(path)?;
-        Ok(Self(
+        Self(
             m.len(),
             m.mtime(),
             m.mtime_nsec(),
@@ -191,7 +262,7 @@ impl Stamp {
             m.ino(),
             m.ctime(),
             m.ctime_nsec(),
-        ))
+        )
     }
 }
 
@@ -200,9 +271,17 @@ fn prepare(
     recipe: &EditRecipe,
     profiles: &x3f_render::CameraProfiles,
     cancel: &AtomicBool,
+    export_cap: Option<u64>,
 ) -> Result<PreparedImage> {
     let merging = recipe.x3i_source == X3iSource::Merge;
-    let _admission = merging.then(|| sfd::begin(path, cancel)).transpose()?;
+    let _admission = if merging {
+        Some(sfd::begin(path, cancel, export_cap)?)
+    } else {
+        if let Some(available) = export_cap {
+            sigma_export::preflight(path, available, cancel)?;
+        }
+        None
+    };
     let options = SceneLinearOptions {
         denoise_intensity: recipe.denoise,
         denoise_options: recipe.denoise_options,
@@ -212,12 +291,15 @@ fn prepare(
     };
     let mut pressure = false;
     let scene = x3f_core::prepare_scene_linear(path, &options, cancel, |_| {
-        if merging && sfd::available() < sfd::RESERVE {
+        if merging && !cancel.load(Ordering::SeqCst) && sfd::available() < sfd::RESERVE {
             pressure = true;
             cancel.store(true, Ordering::SeqCst);
         }
     });
     if pressure {
+        if export_cap.is_some() {
+            return Err(Error(X3F_ERR_RESOURCE, "Available app memory fell during the requested SFD merge. Resume when more memory is available.".into()));
+        }
         return Err(Error(
             X3F_ERR_UNSUPPORTED,
             "Available app memory fell during the SFD merge. Use the middle exposure.".into(),
@@ -252,7 +334,7 @@ impl Session {
             ..Default::default()
         };
         default.validate().map_err(invalid)?;
-        let prepared = prepare(path, &default, &profiles, cancel)?;
+        let prepared = prepare(path, &default, &profiles, cancel, None)?;
         check(cancel)?;
         let size = x3f_render::output_dimensions(
             prepared.image(),
@@ -274,6 +356,7 @@ impl Session {
             size,
             as_shot: prepared.as_shot_white_balance(),
             prepared_apple_wb: None,
+            apple_orientation: None,
             prepared: Some(prepared),
             stamp,
             decoder_identity: None,
@@ -412,6 +495,19 @@ impl Session {
             .transpose()
     }
 
+    fn verify_revision(&self, cancel: &AtomicBool) -> Result<()> {
+        if Stamp::read(&self.path)? != self.stamp
+            || sha256(&self.path, cancel)? != self.revision
+            || Stamp::read(&self.path)? != self.stamp
+        {
+            return Err(Error(
+                X3F_ERR_CONFLICT,
+                "Source changed during export or preparation".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Fails when the source file no longer has the session hash.
     fn check_source(&self, cancel: &AtomicBool) -> Result<()> {
         if Stamp::read(&self.path)? != self.stamp && sha256(&self.path, cancel)? != self.revision {
@@ -474,13 +570,7 @@ impl Session {
         export_target(&self.path, out)
     }
 
-    fn render_with(
-        &mut self,
-        json: &str,
-        mut options: RenderOptions,
-        cancel: &AtomicBool,
-    ) -> Result<x3f_render::RenderedImage> {
-        options.logical_dimensions = self.logical_dimensions;
+    fn render_recipe(&self, json: &str) -> Result<EditRecipe> {
         let mut recipe = self.recipe(json)?;
         if matches!(self.kind, Kind::Dng | Kind::CameraRaw) {
             let requested = recipe
@@ -496,21 +586,63 @@ impl Session {
             recipe.temperature = None;
             recipe.tint = 0.;
         }
+        Ok(recipe)
+    }
+
+    fn select_scene(
+        &mut self,
+        recipe: &EditRecipe,
+        export_cap: Option<u64>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        check(cancel)?;
+        let key = scene_key(recipe);
+        if self.prepared.is_some() && key == self.prepared_key {
+            return Ok(());
+        }
+        if self.decoder_identity.is_some() {
+            return Err(invalid("Reopen the image to change preparation"));
+        }
+        if export_cap.is_some() {
+            self.verify_revision(cancel)?;
+            x3f_renderer_release_caches();
+        }
+        // Never overlap two native scenes. A failed re-preparation leaves no usable scene.
+        self.prepared = None;
+        let next = prepare(&self.path, recipe, &self.profiles, cancel, export_cap)?;
+        check(cancel)?;
+        if export_cap.is_some() {
+            self.verify_revision(cancel)?;
+        }
+        self.prepared = Some(next);
+        self.prepared_key = key;
+        Ok(())
+    }
+
+    fn render_with(
+        &mut self,
+        json: &str,
+        mut options: RenderOptions,
+        cancel: &AtomicBool,
+    ) -> Result<x3f_render::RenderedImage> {
+        if self.decoder_identity.is_some() && self.prepared.is_none() {
+            return Err(Error(
+                X3F_ERR_UNSUPPORTED,
+                "Metadata-only session requires a source spool".into(),
+            ));
+        }
+        options.logical_dimensions = self.logical_dimensions;
+        let recipe = self.render_recipe(json)?;
         if self.decoder_identity.is_some() || recipe.x3i_source == X3iSource::Merge {
             self.check_source(cancel)?;
         }
-        let key = scene_key(&recipe);
-        if self.prepared.is_none() || key != self.prepared_key {
-            if self.decoder_identity.is_some() {
-                return Err(invalid("Reopen the image to change preparation"));
-            }
-            // Free the old scene and its GPU texture first to bound memory.
-            self.prepared = None;
-            let next = prepare(&self.path, &recipe, &self.profiles, cancel)?;
-            check(cancel)?;
-            self.prepared = Some(next);
-            self.prepared_key = key;
-        }
+        // On physical iOS the preparation gate samples live headroom *after* freeing the
+        // stale scene. Editor previews keep their existing admission and status codes.
+        #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+        let cap = (options.max_dimension.is_none() && !options.rgba8).then_some(u64::MAX);
+        #[cfg(not(all(target_os = "ios", not(target_abi = "sim"))))]
+        let cap = None;
+        self.select_scene(&recipe, cap, cancel)?;
         let prepared = self.prepared.as_ref().unwrap();
         let renderer = renderer()?;
         forget_renderer_on_gpu_error(
@@ -855,6 +987,26 @@ pub unsafe extern "C" fn x3f_renderer_validate_source_size(
         renderer()?
             .validate_source_size(width, height)
             .map_err(|e| Error(X3F_ERR_UNSUPPORTED, e.to_string()))
+    })
+}
+
+/// # Safety
+/// See the public header. No source pixels or GPU textures are allocated.
+#[no_mangle]
+pub unsafe extern "C" fn x3f_renderer_source_texture_bytes(
+    width: u32,
+    height: u32,
+    out_bytes: *mut u64,
+    error: *mut *mut c_char,
+) -> i32 {
+    ffi(error, || {
+        let out = unsafe { out_bytes.as_mut() }.ok_or_else(|| invalid("out_bytes is NULL"))?;
+        *out = 0;
+        apple_raw::apple_pixel_count(width, height)?;
+        *out = renderer()?
+            .source_texture_bytes(width, height)
+            .map_err(|e| Error(X3F_ERR_UNSUPPORTED, e.to_string()))?;
+        Ok(())
     })
 }
 

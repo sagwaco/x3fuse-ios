@@ -86,6 +86,9 @@ enum OriginalConversion {
                                                           compress, recovery, opcodes, token.pointer, &warnings, &error)
                         }
                         if status == X3F_ERR_CANCELLED { throw CancellationError() }
+                        if status == X3F_ERR_RESOURCE || status == X3F_ERR_STORAGE {
+                            throw ExportPaused(message: error.map { String(cString: $0) } ?? "More memory or disk space is needed for original conversion.")
+                        }
                         guard status == X3F_OK else {
                             throw Failure(errorDescription: error.map { String(cString: $0) } ?? "Original conversion failed.")
                         }

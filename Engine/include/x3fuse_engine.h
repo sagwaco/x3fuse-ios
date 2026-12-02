@@ -51,6 +51,8 @@ typedef enum {
                                 newer revision, an equal revision with a
                                 different recipe, or an unreadable existing
                                 document that the engine keeps. */
+    X3F_ERR_RESOURCE = 9,    /* Recoverable allocation/budget/headroom failure. */
+    X3F_ERR_STORAGE = 10,    /* Insufficient disk space or quota. */
 } X3fStatus;
 
 typedef enum {
@@ -74,10 +76,17 @@ typedef struct {
 
 /* Renderer output version. Use it only in preview cache keys. */
 uint32_t x3f_render_version(void);
+/* Serial worker: after releasing preview sessions, discard the shared GPU device. */
+void x3f_renderer_release_caches(void);
 /* Worker-only. Checks the Apple bridge pixel count and actual GPU texture-array
  * capacity before decoding width x height. May create the shared GPU device;
  * does not reserve memory or guarantee enough is available. */
 X3fStatus x3f_renderer_validate_source_size(uint32_t width, uint32_t height, char **error);
+
+/* Fast-path admission estimate: bytes in the full padded source texture array.
+ * Zeroes out_bytes on failure. Does not allocate or upload a source texture. */
+X3fStatus x3f_renderer_source_texture_bytes(uint32_t width, uint32_t height,
+                                           uint64_t *out_bytes, char **error);
 
 X3fCancel *x3f_cancel_new(void);
 /* Requests cancel. A cancelled call returns X3F_ERR_CANCELLED. */
@@ -133,6 +142,13 @@ X3fStatus x3f_session_open_apple_raw(const char *source_path, const float *rgba,
                                     const X3fCancel *cancel, X3fSession **out,
                                     char **error);
 
+/* Same decoder metadata/validation as above, with full dimensions only.
+ * No pixel buffer or GPU allocation. Use the existing info/recipe/document
+ * validation calls on this handle. Ordinary pixel operations are unavailable. */
+X3fStatus x3f_session_open_apple_metadata(const char *source_path, const char *metadata_json,
+                                          const X3fCancel *cancel, X3fSession **out,
+                                          char **error);
+
 /*
  * Opens and prepares the RAW at path: X3F, or the middle exposure of X3I.
  * Only an explicit merge recipe requests SFD for later rendering; original
@@ -142,6 +158,22 @@ X3fStatus x3f_session_open_apple_raw(const char *source_path, const float *rgba,
  */
 X3fStatus x3f_session_open(const char *path, const X3fCancel *cancel,
                            X3fSession **out, char **error);
+
+/* Cold Sigma preparation gate for export only; checks original native dimensions
+ * against available bytes without decoding or changing the selected SFD mode.
+ * RESOURCE means preparation should wait. Zero does not mean unlimited. */
+X3fStatus x3f_sigma_export_preflight(const char *path, uint64_t available,
+                                    const X3fCancel *cancel, char **error);
+
+/* Serial worker, before bounded Sigma export. Reuse an exact matching native
+ * scene; otherwise drop the stale scene and admit native preparation under
+ * available_bytes, an upper bound. On device, measure actual headroom after
+ * dropping the stale scene; the stricter SFD layout/live memory gate still applies.
+ * Discards the cached GPU source, not a matching native scene. Never substitutes a denoise setting, frame or SFD mode. RESOURCE means wait.
+ * May leave no prepared scene after failed admission, preparation or cancellation. */
+X3fStatus x3f_session_prepare_sigma_export(X3fSession *session, const char *recipe_json,
+                                          uint64_t available_bytes, const X3fCancel *cancel,
+                                          char **error);
 
 /*
  * Writes owned JSON to *out_json:
@@ -348,6 +380,45 @@ X3fStatus x3f_session_export_rendered(X3fSession *session, const char *recipe_js
                                       bool replace, const X3fCancel *cancel,
                                       char **error);
 
+/* Check a fresh job before decoding its first source band; makes no files/GPU
+ * allocations. Includes remaining_source_bytes (0 for prepared Sigma), exact
+ * edited RGB16 dimensions and a conservative estimate of the resized output.
+ * Resumed jobs use export_bounded's verified per-phase residual checks instead.
+ * Caller provides an existing scratch directory and output parent. */
+X3fStatus x3f_session_bounded_preflight(X3fSession *session, const char *recipe_json,
+                                        const char *options_json, const char *scratch_dir,
+                                        const char *out_path, uint64_t remaining_source_bytes,
+                                        const X3fCancel *cancel, char **error);
+
+/* Synchronous on the export worker thread; never retained. Do not reenter
+ * the session from the callback. x3f_cancel_set is allowed. total_rows > 0.
+ * Rows below total mark the initial/resumed render position or a newly synced
+ * band. rows == total marks the start of encoding, including encode-only resume. */
+typedef void (*X3fExportProgress)(void *context, uint32_t developed_rows, uint32_t total_rows);
+
+/*
+ * Full-resolution disk-backed development and encoding, never replaces out_path.
+ * Apple: open_apple_metadata handle + source_spool_path, exactly width*height*12
+ * bytes, native-endian finite RGB32F in the same geometry/WB/decoder as declared.
+ * Caller must prove full native decode/coverage, bind spool to the immutable job
+ * and source revision, and prevent concurrent mutation of inputs/scratch.
+ * Sigma: pass NULL spool and a full prepared session matching recipe preparation
+ * settings; this does not prepare RAW, switch frames or change SFD modes.
+ * scratch_dir is an existing private directory exclusively owned by this job,
+ * never another job or user directory. Keep it on interruption; remove only on
+ * explicit discard/success. Completed, synced RGB16 bands are verified on resume.
+ * Use the same options_json as export_rendered. budget_bytes is an upper bound
+ * for active render/codec working buffers, not including Sigma's resident scene,
+ * system/driver memory or other sessions. Zero is never unlimited. CANCELLED,
+ * RESOURCE and STORAGE are distinct. Do not share a file until success.
+ */
+X3fStatus x3f_session_export_bounded(X3fSession *session, const char *recipe_json,
+                                     const char *source_spool_path, const char *scratch_dir,
+                                     const char *out_path, const char *options_json,
+                                     uint64_t budget_bytes, const X3fCancel *cancel,
+                                     X3fExportProgress progress, void *progress_context,
+                                     char **error);
+
 /*
  * Converts the original RAW to DNG with x3f-core, as the desktop batch does:
  * all camera Color Mode profiles with as shot as the default, metadata from
@@ -382,7 +453,8 @@ typedef enum {
  * is available for TIFF/DNG only. Recovery and opcodes are DNG-only; pass
  * NULL for opcodes unless exporting a DNG without recovery. No overwrite.
  * Limits: 32 MP sensor sections, 192 MiB per frame, 1 GiB per X3I, 64 MiB
- * embedded JPEG for extraction. Cancellation before publication leaves no output.
+ * embedded JPEG for extraction. Insufficient device headroom returns RESOURCE for retry.
+ * Cancellation before publication leaves no output.
  * The optional warnings_json receives an owned JSON array on success. */
 X3fStatus x3f_original_convert(const char *source_path, const char *out_path,
                                X3fOriginalFormat format, bool compress,

@@ -50,6 +50,7 @@ final class AppModel: ObservableObject {
 
     let library: AssetLibrary
     let worker: any ImageEngine
+    let jobStore: ExportJobStore
     private var requests = LatestRequest<(ImportedAsset, EditSettings)>()
     private var displayedPreviewTicket: UInt64?
     private var pumping = false
@@ -64,7 +65,8 @@ final class AppModel: ObservableObject {
     private let edits = EditSaveQueue()
     @Published private var saveErrors: [UUID: String] = [:]
 
-    init(library: AssetLibrary = AssetLibrary(), worker: any ImageEngine = EngineWorker()) {
+    init(library: AssetLibrary = AssetLibrary(), worker: any ImageEngine = EngineWorker(), jobStore: ExportJobStore = .application) {
+        self.jobStore = jobStore
         self.library = library
         self.worker = worker
     }
@@ -77,6 +79,7 @@ final class AppModel: ObservableObject {
         editedIDsChangedDuringScan = []
         defer { editedIDsChangedDuringScan = nil }
         do {
+            do { try await batchExport.recover(model: self) } catch { message = error.localizedDescription }
             let stored = try await library.list()
             let known = Set(assets.map(\.id))
             assets.append(contentsOf: stored.filter { !known.contains($0.id) })
@@ -277,7 +280,7 @@ final class AppModel: ObservableObject {
             status = "Paused while the app is inactive."
         } else {
             worker.setActive(true)
-            if !isBenchmarking && !isExporting && !isTransferringRecipe {
+            if !isBenchmarking && !isExporting && !isTransferringRecipe && batchExport.pending == nil {
                 if currentEdits == nil, selectedID != nil { select(selectedID) }
                 else {
                     if let adjustmentRecipe { adjustmentRequests.submit(adjustmentRecipe) }
@@ -288,7 +291,7 @@ final class AppModel: ObservableObject {
     }
 
     func enterBackground() {
-        batchExport.cancel()
+        batchExport.pause(reason: "The app entered the background.")
         cancelImport()
         if isBenchmarking { benchmarkCancellationEvents.append("background") }
         setActive(false)
@@ -298,7 +301,7 @@ final class AppModel: ObservableObject {
     }
 
     func memoryWarning() {
-        batchExport.cancel()
+        batchExport.pause(reason: "iOS requested more memory.")
         if isBenchmarking { benchmarkCancellationEvents.append("memoryWarning") }
         clearCrop()
         clearAdjustment()
@@ -553,10 +556,18 @@ final class AppModel: ObservableObject {
         worker.cancel()
         saveTask?.cancel()
         await savePendingEdits()
+        if isExporting { frame = nil }
         return Set(edits.pending.keys)
     }
 
     func export(_ format: ExportFormat = .jpeg) {
+        if format != .dng {
+            guard let asset = selectedAsset, selectedSaveError == nil, canStartBatchExport else { return }
+            exportURL = nil
+            batchExport.start(model: self, assets: [asset], format: format == .jpeg ? .jpeg : .tiff,
+                              options: RenderExportOptions(), fromEditor: true)
+            return
+        }
         exportResult(format.title) { asset, recipe in
             try await self.worker.export(asset: asset, settings: recipe, format: format)
         }
@@ -808,7 +819,11 @@ final class AppModel: ObservableObject {
             var normalized = pending
             normalized.document.recipe = try await self.worker.normalize(pending.document.recipe)
             if !asset.isSigmaRAW {
-                normalized.document = try await self.worker.validateDocument(asset: asset, json: normalized.document.json, previous: nil)
+                if self.isExporting && self.active {
+                    normalized.document = try await self.worker.validateForExport(asset: asset, json: normalized.document.json)
+                } else {
+                    normalized.document = try await self.worker.validateDocument(asset: asset, json: normalized.document.json, previous: nil)
+                }
             }
             let edited = try await self.library.saveEdits(normalized, asset: asset)
             self.updateEditedID(asset.id, edited: edited)

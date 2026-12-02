@@ -175,7 +175,7 @@ fn meter(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_i
     workgroupBarrier();
     let page=textureDimensions(raw_source);
     let cols=(p.source_size.x-1u)/page.x+1u;
-    let origin=vec2<u32>(id.z%cols,id.z/cols)*page;
+    let origin=p.source_size.zw+vec2<u32>(id.z%cols,id.z/cols)*page;
     if all(id.xy<page) && all(origin+id.xy<p.source_size.xy) {
         let texel=vec2<i32>(origin+id.xy);let c=textureLoad(raw_source,vec2<i32>(id.xy),i32(id.z),0).rgb;
         var gain=1.0;
@@ -275,7 +275,7 @@ fn scan(@builtin(global_invocation_id) id:vec3<u32>) {
 }
 // Locate each tap independently: a bilinear footprint may cross up to four layers.
 fn raw_at(at:vec2<i32>)->vec3<f32> {
-    if textureNumLayers(raw_source)==1u { return textureLoad(raw_source,at,0,0).rgb; }
+    if textureNumLayers(raw_source)==1u { return textureLoad(raw_source,at-vec2<i32>(p.source_size.zw),0,0).rgb; }
     let page=textureDimensions(raw_source);
     let cell=vec2<u32>(at)/page;
     let cols=(p.source_size.x-1u)/page.x+1u;
@@ -289,6 +289,14 @@ fn sample(@builtin(global_invocation_id) id:vec3<u32>) {
     let h=vec3<f32>(dot(p.v[24].xyz,global),dot(p.v[25].xyz,global),dot(p.v[40].xyz,global));
     let at=clamp(h.xy/h.z,vec2<f32>(0),vec2<f32>(bounds));
     let lo=vec2<i32>(floor(at));let hi=min(lo+1,bounds);let f=at-vec2<f32>(lo);
+    // A bounded upload must contain both global taps. Refuse an incomplete tile
+    // rather than silently sampling WebGPU's out-of-bounds texture value.
+    if textureNumLayers(raw_source)==1u && any(textureDimensions(raw_source)!=p.source_size.xy) {
+        let origin=vec2<i32>(p.source_size.zw);
+        if any(lo<origin) || any(hi-origin>=vec2<i32>(textureDimensions(raw_source))) {
+            atomicStore(&frame_peak[1],1u);return;
+        }
+    }
     let t0=raw_at(lo);let t1=raw_at(vec2<i32>(hi.x,lo.y));
     let t2=raw_at(vec2<i32>(lo.x,hi.y));let t3=raw_at(hi);
     let top=t0*(1.0-f.x)+t1*f.x;let bottom=t2*(1.0-f.x)+t3*f.x;

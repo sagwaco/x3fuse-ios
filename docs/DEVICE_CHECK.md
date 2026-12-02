@@ -74,9 +74,13 @@ reset privacy permissions, or format a card for this check.
    corner. Compare the sharpened detail against the same area of an export,
    including after crop, rotation and white balance changes. Double-tap to fit.
    Export a >24 MP original at full size as JPEG and 16-bit TIFF. Check output
-   dimensions against the *edited* frame. On a low-memory device check that a
-   refused export leaves no partial file, retains edits, and still offers the
-   separate small **Preview JPEG**. Only try an X3I merge if the app reports enough
+   dimensions against the *edited* frame. On 4 GB hardware, run the
+   [100 MP acceptance protocol](../scripts/test-bounded-export.md) using an
+   isolated QA bundle and a copy of the supported LinearRaw fixture. Require
+   completion of **both** formats at no more than 1 GiB starting process
+   headroom. Separately check an unverified decoder safely pauses with no
+   partial or lost edits; this does not count as a full-export success.
+   Only try an X3I merge if the app reports enough
    headroom. Foregrounding, memory pressure and low storage depend on your device.
 
 Physical signing, USB power/format support, device-specific Apple RAW support,

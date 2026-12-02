@@ -6,12 +6,13 @@ import CoreFoundation
 
 struct AppleRAWError: LocalizedError {
     let errorDescription: String?
-    init(_ message: String) { errorDescription = message }
+    let isMemoryLimit: Bool
+    init(_ message: String, isMemoryLimit: Bool = false) { errorDescription = message; self.isMemoryLimit = isMemoryLimit }
 }
 
-struct AppleRAWMetadata: Codable {
-    let width: UInt32
-    let height: UInt32
+struct AppleRAWMetadata: Codable, Equatable {
+    var width: UInt32
+    var height: UInt32
     let originalWidth: UInt32
     let originalHeight: UInt32
     var defaultUserCrop: [Double]? = nil
@@ -85,7 +86,7 @@ enum AppleRAW {
             UInt64(storedPixels) * 16 + UInt64(outputPixels) * 48 + 128 * 1024 * 1024
         }
 
-        fileprivate var plannedMemory: UInt64 {
+        var plannedMemory: UInt64 {
             let factor = Double(scale)
             return memoryNeeded(outputPixels: Int(ceil(Double(width) * factor)) * Int(ceil(Double(height) * factor)))
         }
@@ -133,7 +134,7 @@ enum AppleRAW {
                 throw AppleRAWError("The decoded image does not match the planned full-area dimensions.")
             }
             guard availableMemory >= memoryNeeded(outputPixels: Int(extent.width) * Int(extent.height)) else {
-                throw AppleRAWError("Not enough available memory to decode the image.")
+                throw AppleRAWError("Not enough available memory to decode the image.", isMemoryLimit: true)
             }
             return (Int(extent.width), Int(extent.height))
         }
@@ -177,7 +178,7 @@ enum AppleRAW {
         // Only detail may trade resolution for memory; never silently export a proxy.
         var low = min(previewMaximumEdge, edge), high = edge
         guard case .detail = mode, plan(low).plannedMemory <= availableMemory else {
-            throw AppleRAWError("Not enough available memory to decode the image.")
+            throw AppleRAWError("Not enough available memory to decode the image.", isMemoryLimit: true)
         }
         while low < high {
             let mid = (low + high + 1) / 2
@@ -439,9 +440,13 @@ enum AppleRAW {
         var hash = SHA256()
         while true {
             try checkCancellation()
-            let data = try file.read(upToCount: 1024 * 1024) ?? Data()
-            if data.isEmpty { break }
-            hash.update(data: data)
+            // NSFileHandle may autorelease each NSData until the outer decode completes.
+            let eof = try autoreleasepool {
+                guard let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty else { return true }
+                hash.update(data: data)
+                return false
+            }
+            if eof { break }
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -529,60 +534,80 @@ enum AppleRAW {
         return (rgba, w, h)
     }
 
-    // Call this helper on a background serial queue.
+    struct Prepared {
+        let plan: DecodePlan
+        let metadata: AppleRAWMetadata
+        let normalizeCoverage: Bool
+        let image: () throws -> CIImage
+
+        func decode(url: URL, availableMemory: UInt64, checkCancellation: () throws -> Void) throws -> AppleRAWImage {
+            try checkCancellation()
+            let (rgba, width, height) = try AppleRAW.linearPixels(image(), plan: plan, availableMemory: availableMemory,
+                normalizeCoverage: normalizeCoverage, checkCancellation: checkCancellation)
+            guard try AppleRAW.sourceHash(url, checkCancellation: checkCancellation) == metadata.sourceRevision else {
+                throw AppleRAWError("The source changed during decoding. Reopen the image before editing.")
+            }
+            var rendered = metadata
+            rendered.width = UInt32(width)
+            rendered.height = UInt32(height)
+            return AppleRAWImage(rgba: rgba, metadata: rendered, canExportFullResolution: true)
+        }
+    }
+
+    // Validates metadata and configures the exact decoder, but does not request any pixels.
+    static func prepare(url: URL, availableMemory: UInt64, mode: DecodeMode, whiteBalance: WhiteBalance?,
+                        checkCancellation: () throws -> Void) throws -> Prepared {
+        try checkCancellation()
+        let revision = try sourceHash(url, checkCancellation: checkCancellation)
+        let source = try sourceGeometry(url, checkCancellation: checkCancellation)
+        let active = try numbers(source.dng[kCGImagePropertyDNGActiveArea as String], count: 4)
+        let cropSize = try numbers(source.dng[kCGImagePropertyDNGDefaultCropSize as String]
+            ?? [active[3] - active[1], active[2] - active[0]], count: 2)
+        let sourceSize = CGSize(width: cropSize[0], height: cropSize[1])
+        let plan = try decodePlan(dng: source.dng, nativeSize: sourceSize, mode: mode,
+                                  availableMemory: availableMemory, storedPixels: source.storedWidth * source.storedHeight)
+        try checkCancellation()
+        guard let raw = CIRAWFilter(imageURL: url) else {
+            throw AppleRAWError("Apple RAW does not support this DNG.")
+        }
+        let decoder = try dngDecoder(current: raw.decoderVersion, supported: raw.supportedDecoderVersions)
+        raw.decoderVersion = decoder
+        guard raw.decoderVersion == decoder,
+              raw.properties[kCGImagePropertyDNGDictionary as String] != nil else {
+            throw AppleRAWError("Apple RAW could not select the supported DNG decoder.")
+        }
+        try checkCancellation()
+        let dng = source.dng
+        let orientation = source.orientation
+        guard raw.orientation.rawValue == orientation, raw.decoderVersion.rawValue.hasSuffix(".dng") else {
+            throw AppleRAWError("The DNG decoder or orientation is unsupported.")
+        }
+        let baseline = source.baselineExposure
+        guard abs(baseline) <= 16 else { throw AppleRAWError("The DNG exposure metadata is unsupported.") }
+        try configure(raw, baseline: baseline)
+        let asShot = try applyWhiteBalance(whiteBalance, to: raw)
+        // Scaling can change the decoder's native size. Check source geometry first.
+        _ = try originalDimensions(dng: dng, extent: CGRect(origin: .zero, size: raw.nativeSize))
+        raw.scaleFactor = plan.scale
+        let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: " ", with: "_")
+        let identity = decoderIdentity(os: os, version: raw.decoderVersion.rawValue,
+                                     usesDefaultCrop: source.usesDefaultCropIdentity, usesUserCrop: plan.defaultUserCrop != nil)
+        return Prepared(plan: plan, metadata: AppleRAWMetadata(width: UInt32(plan.width), height: UInt32(plan.height),
+            originalWidth: UInt32(plan.width), originalHeight: UInt32(plan.height),
+            defaultUserCrop: plan.defaultUserCrop, orientation: orientation, sourceRevision: revision, decoderIdentity: identity,
+            baselineExposure: baseline, asShotTemperature: asShot.temperature, asShotTint: asShot.tint,
+            preparedWhiteBalance: whiteBalance), normalizeCoverage: plan.scale < 1) {
+                guard let image = raw.outputImage else { throw AppleRAWError("Apple RAW could not decode this DNG.") }
+                return image
+            }
+    }
+
     static func decode(url: URL, availableMemory: UInt64, mode: DecodeMode = .preview, whiteBalance: WhiteBalance? = nil,
                        checkCancellation: () throws -> Void) throws -> AppleRAWImage {
         try autoreleasepool {
-            try checkCancellation()
-            let revision = try sourceHash(url, checkCancellation: checkCancellation)
-            let source = try sourceGeometry(url, checkCancellation: checkCancellation)
-            let active = try numbers(source.dng[kCGImagePropertyDNGActiveArea as String], count: 4)
-            let cropSize = try numbers(source.dng[kCGImagePropertyDNGDefaultCropSize as String]
-                ?? [active[3] - active[1], active[2] - active[0]], count: 2)
-            let sourceSize = CGSize(width: cropSize[0], height: cropSize[1])
-            let plan = try decodePlan(dng: source.dng, nativeSize: sourceSize, mode: mode,
-                                      availableMemory: availableMemory, storedPixels: source.storedWidth * source.storedHeight)
-            try checkCancellation()
-            guard let raw = CIRAWFilter(imageURL: url) else {
-                throw AppleRAWError("Apple RAW does not support this DNG.")
-            }
-            let decoder = try dngDecoder(current: raw.decoderVersion, supported: raw.supportedDecoderVersions)
-            raw.decoderVersion = decoder
-            guard raw.decoderVersion == decoder,
-                  raw.properties[kCGImagePropertyDNGDictionary as String] != nil else {
-                throw AppleRAWError("Apple RAW could not select the supported DNG decoder.")
-            }
-            try checkCancellation()
-            let dng = source.dng
-            let orientation = source.orientation
-            guard raw.orientation.rawValue == orientation, raw.decoderVersion.rawValue.hasSuffix(".dng") else {
-                throw AppleRAWError("The DNG decoder or orientation is unsupported.")
-            }
-            let baseline = source.baselineExposure
-            guard abs(baseline) <= 16 else { throw AppleRAWError("The DNG exposure metadata is unsupported.") }
-            try configure(raw, baseline: baseline)
-            let asShot = try applyWhiteBalance(whiteBalance, to: raw)
-            // Scaling can change the decoder's native size. Check source geometry first.
-            _ = try originalDimensions(dng: dng, extent: CGRect(origin: .zero, size: raw.nativeSize))
-            raw.scaleFactor = plan.scale
-            try checkCancellation()
-            guard let image = raw.outputImage else { throw AppleRAWError("Apple RAW could not decode this DNG.") }
-            try checkCancellation()
-            let (rgba, width, height) = try linearPixels(image, plan: plan, availableMemory: availableMemory,
-                normalizeCoverage: plan.scale < 1, checkCancellation: checkCancellation)
-            guard try sourceHash(url, checkCancellation: checkCancellation) == revision else {
-                throw AppleRAWError("The DNG changed during decoding. The source was kept unchanged.")
-            }
-            try checkCancellation()
-            let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: " ", with: "_")
-            let identity = decoderIdentity(os: os, version: raw.decoderVersion.rawValue,
-                                         usesDefaultCrop: source.usesDefaultCropIdentity, usesUserCrop: plan.defaultUserCrop != nil)
-            return AppleRAWImage(rgba: rgba, metadata: AppleRAWMetadata(width: UInt32(width), height: UInt32(height),
-                originalWidth: UInt32(plan.width), originalHeight: UInt32(plan.height),
-                defaultUserCrop: plan.defaultUserCrop, orientation: UInt16(orientation), sourceRevision: revision, decoderIdentity: identity,
-                baselineExposure: baseline, asShotTemperature: asShot.temperature, asShotTint: asShot.tint,
-                preparedWhiteBalance: whiteBalance),
-                canExportFullResolution: source.canExportFullResolution(width: plan.width, height: plan.height))
+            let prepared = try prepare(url: url, availableMemory: availableMemory, mode: mode, whiteBalance: whiteBalance,
+                                       checkCancellation: checkCancellation)
+            return try prepared.decode(url: url, availableMemory: availableMemory, checkCancellation: checkCancellation)
         }
     }
 }

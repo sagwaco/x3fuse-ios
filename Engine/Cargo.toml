@@ -12,6 +12,11 @@ name = "x3fuse_engine"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+libc = "0.2"
+bytemuck = "1"
+flate2 = { version = "1", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+tiff = { version = "0.10", default-features = false }
 # Same features as the desktop editor, so output matches.
 x3f-core = { version = "=0.4.0", features = ["gpu", "serde"] }
 x3f-render = { path = "../Vendor/x3f-render" }

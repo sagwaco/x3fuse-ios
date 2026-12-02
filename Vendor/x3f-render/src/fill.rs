@@ -26,25 +26,53 @@ pub(crate) fn grid_size(width: u32, height: u32) -> (u32, u32, u32) {
 pub(crate) struct Grid(Vec<[f32; 3]>);
 impl Grid {
     pub(crate) fn new(image: &SceneLinearImage) -> Self {
-        let (cell, w, h) = grid_size(image.width, image.height);
-        let mut sum = vec![[0f32; 4]; (w * h) as usize];
+        let mut grid = GridSum::new(image.width, image.height);
         for (y, row) in image
             .data
-            .chunks_exact(image.width as usize * 3)
+            .as_chunks::<3>()
+            .0
+            .chunks(image.width as usize)
             .enumerate()
         {
-            let line = &mut sum[(y as u32 / cell * w) as usize..];
-            for (at, block) in line.iter_mut().zip(row.chunks(cell as usize * 3)) {
-                for rgb in block.as_chunks::<3>().0 {
-                    for c in 0..3 {
-                        at[c] += rgb[c];
-                    }
-                    at[3] += 1.;
-                }
-            }
+            grid.add(0, y as u32, row);
         }
-        Self(
-            sum.iter()
+        grid.finish()
+    }
+}
+
+/// Feed contiguous row segments in native raster order, just like the in-memory sum.
+pub(crate) struct GridSum {
+    cell: u32,
+    width: u32,
+    sums: Vec<[f32; 4]>,
+}
+impl GridSum {
+    pub(crate) fn new(width: u32, height: u32) -> Self {
+        let (cell, w, h) = grid_size(width, height);
+        Self {
+            cell,
+            width: w,
+            sums: vec![[0.; 4]; (w * h) as usize],
+        }
+    }
+    pub(crate) fn add(&mut self, mut x: u32, y: u32, mut pixels: &[[f32; 3]]) {
+        while !pixels.is_empty() {
+            let n = pixels.len().min((self.cell - x % self.cell) as usize);
+            let sum = &mut self.sums[(y / self.cell * self.width + x / self.cell) as usize];
+            for rgb in &pixels[..n] {
+                for c in 0..3 {
+                    sum[c] += rgb[c];
+                }
+                sum[3] += 1.;
+            }
+            pixels = &pixels[n..];
+            x += n as u32;
+        }
+    }
+    pub(crate) fn finish(self) -> Grid {
+        Grid(
+            self.sums
+                .iter()
                 .map(|s| [s[0] / s[3], s[1] / s[3], s[2] / s[3]])
                 .collect(),
         )

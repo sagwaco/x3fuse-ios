@@ -1,10 +1,29 @@
 # Plan: full-resolution exports with bounded memory
 
-Status: proposed against `96fb9b1`. The user should tap the same **Export JPEG** or **16-bit TIFF** action and get the same edited pixels, dimensions, profile and settings. When RAM is tight, spend time and temporary disk space instead. Never substitute a preview, reduce quality, discard edits or turn off an effect to finish.
+Status: implemented for eligible inputs; physical 4 GB acceptance is still open. The original design below was proposed against `96fb9b1`. The user should tap the same **Export JPEG** or **16-bit TIFF** action and get the same edited pixels, dimensions, profile and settings. When RAM is tight, spend time and temporary disk space instead. Never substitute a preview, reduce quality, discard edits or turn off an effect to finish.
 
-## What has to change
+## What is available
 
-The [current Apple path](APPLE_RAW.md) admits a native 100 MP decode at about **6.1 GiB of available process memory**. That is a safety estimate, not a measured peak. At 100 MP, these individual buffers explain why lowering the guard is unsafe:
+- The editor and library use the same export jobs. The worker chooses an in-memory or disk-backed render before requesting native Apple pixels. Backgrounding or a memory warning pauses the job; Resume is explicit, including after relaunch. Cancel keeps any files already published. A partial is never a shareable export.
+- Fully incremental source preparation currently supports a checked subset of single-image, uncompressed RGB8/RGB16 TIFFs and single-IFD, uncompressed, contiguous RGB16 LinearRaw DNGs using Apple's `8.dng` decoder. The DNG path checks overlapping source rows with the current white balance. Unrecognized color metadata, spatial opcodes, CFA data, different decoders, or a failed equivalence check do **not** authorize an approximate decode. If the original decoder fits, its full result can still feed the disk-backed renderer. Otherwise export pauses before the large allocation. Native Sigma preparation and X3I merge have separate guards. Original Sigma TIFF/DNG conversion is not streamed; insufficient device headroom pauses the job for retry.
+- For a default, uncropped 100 MP TIFF, allow about **2.4 GB of free disk**, plus filesystem overhead: up to 1.2 GB for the RGB32F source, 0.6 GB for developed rows and 0.6 GB for the finished image. Resize, compression and checkpoints change the requirement. Wide effects can need substantially more temporary space: for example, a 2000 px halo around a 1024 px tile with six RGBA32F intermediates adds about 2.4 GB. The exporter checks this space before writing the intermediates. The worker verifies synced source and developed prefixes before reusing them; a killed encoder restarts from verified rows, not from a partial JPEG or TIFF. Final files are published without overwriting an existing destination.
+- The renderer budgets the source window, effect buffers, readback and uploads together. If a blur needs too many neighboring pixels for ordinary tiling, the renderer writes intermediate passes as native RGBA32F in private scratch. It keeps the original radius, grain coordinates and whole-image metering. Work for an interrupted tile can be repeated. If even one pass cannot run safely, the job reports the limit rather than changing the image.
+
+For verification and the opt-in hardware protocol, see [the acceptance guide](../scripts/test-bounded-export.md). The physical gate below requires actual completion, not just simulator parity or a lower memory estimate.
+
+## What was verified
+
+| Check | Result |
+| --- | --- |
+| Automatic routing, Release iOS 18.6 and 26 simulators, 1 GiB worker ceiling | Both the 12500×8000 LinearRaw DNG and the rotated 20000×5000 RGB TIFF exported native-size JPEG and RGB16 TIFF. On each backend the JPEG matched the high-memory file byte for byte and every decoded TIFF sample matched. The ceiling is not a measurement of physical device RAM. |
+| Film with wide halos | With a 32 MiB render budget on the iOS 18.6 simulator, the edited TIFF matched every reference RGB16 sample. Separate host Metal tests compared Film, grain, halation and global metering across tile boundaries and after a mid-band restart. These Film tests used smaller images, not a 100 MP Film benchmark. |
+| Real 41 MP Leica CFA DNG, iOS 18.6 simulator | With enough memory, the original Apple decode feeding the bounded renderer matched the full-reference exports. At 1 GiB the app paused before native decode. This is **not** low-memory CFA completion. |
+| Interrupted export, iOS 18.6 simulator | One 100 MP job was terminated during source preparation, development and ZIP TIFF encoding. No partial appeared in Exports. Explicit Resume after each relaunch produced one TIFF. Independently decompressing it matched all 600,000,000 developed RGB16 bytes; both original hashes stayed unchanged. A separate private-volume test with 3 MiB left after source preparation paused and then resumed to the exact reference. |
+| Source-preparation peak, separate processes | For the 100 MP chart, the Release macOS probe measured **47 MB vs 2.95 GB** for bands vs full decode with identical RGB32F bytes. On the iOS 18.6 simulator the rotated TIFF measured **29 MB vs 2.02 GB**. These are decoder-only process peaks, **not** the memory for a finished export on an iPhone or iPad. |
+
+## Original bottleneck
+
+The [in-memory Apple path](APPLE_RAW.md) admits a native 100 MP decode at about **6.1 GiB of available process memory**. That is a safety estimate, not a measured peak. At 100 MP, these individual buffers explain why lowering the guard is unsafe:
 
 | Stage | Current whole-image allocation |
 | --- | ---: |
@@ -13,9 +32,9 @@ The [current Apple path](APPLE_RAW.md) admits a native 100 MP decode at about **
 | `Vendor/x3f-render`: GPU source texture array | about 1.6 GB |
 | Renderer output: RGB16 before encoding or optional resize | 0.6 GB |
 
-These are decimal sizes with different lifetimes. They exclude decoder internals, filter workspace and resize intermediates. GPU paging solves the texture *dimension* limit, but all pages are still resident. JPEG already writes compressed bytes incrementally; it still reads a complete RGB16 image. Neither smaller output tiles alone nor a new memory entitlement solves the problem.
+These are decimal sizes with different lifetimes. Fast-path admission also counts GPU array padding. The table excludes decoder internals, filter workspace and resize intermediates. GPU paging solves the texture *dimension* limit, but all pages are still resident. JPEG already writes compressed bytes incrementally; it still reads a complete RGB16 image. Neither smaller output tiles alone nor a new memory entitlement solves the problem.
 
-## Implementation order
+## Implementation sequence (original plan)
 
 1. **Prove the decoder first.** Build a Release probe that requests native-scale bands from the existing `CIRAWFilter` into one reusable float buffer with intermediate caching disabled. Compare the stitched pixels with a reference made on a high-memory device using the same decoder build, white balance, active area and orientation. Start with the real 41 MP Leica and the 12500×8000 DNG; include a CFA DNG, a supported camera RAW and an ImageIO raster. On a physical iPad mini 6 or comparable low-memory iPhone, record peak process footprint, Metal allocations, live headroom and elapsed time as band size changes. A [Core Image render rectangle](https://developer.apple.com/documentation/coreimage/cicontext/render%28_%3Atobitmap%3Arowbytes%3Abounds%3Aformat%3Acolorspace%3A%29) bounds the destination, **not necessarily the RAW decoder**. An earlier [60 MP preview](benchmarks/stage8-apple-preview.json) already peaked at 1.43 GB on the mini. If the decoder still requires the full raster internally, that format needs a genuinely incremental decoder proven equivalent for the saved recipe. Do not loop over smaller rectangles, silently change decoder identity or claim support on that hardware until this is resolved.
 

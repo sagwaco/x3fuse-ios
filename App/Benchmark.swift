@@ -39,6 +39,7 @@ final class MemorySampler: @unchecked Sendable {
 
 extension AssetLibrary {
     func prepareDocuments() throws {
+        ExportScratch.purgeAbandoned()
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         for name in ["Exports", "Benchmarks"] {
             let directory = documents.appendingPathComponent(name, isDirectory: true)

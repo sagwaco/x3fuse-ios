@@ -160,6 +160,33 @@ final class BatchExportTests: XCTestCase {
         XCTAssertEqual(files.filter { $0.lastPathComponent.contains(stem) }.map(\.lastPathComponent), [url.lastPathComponent])
     }
 
+    func testPressureAfterFirstPublicationPausesAndForegroundResumeKeepsSameBatch() async throws {
+        let (model, assets) = try makePhotos(count: 2)
+        defer { removeAssets(assets) }
+        let batch = model.batchExport
+        let observation = batch.$outputs.filter { $0.count == 1 }.first().sink { _ in model.memoryWarning() }
+        defer { observation.cancel() }
+        batch.start(model: model, assets: assets, format: .jpeg, options: .init())
+        await batch.task?.value
+        let first = try XCTUnwrap(batch.outputs.first)
+        let jobID = try XCTUnwrap(batch.pending?.id)
+        XCTAssertFalse(batch.cancelled)
+        XCTAssertNotNil(batch.pauseReason)
+        model.enterBackground(); batch.resume(model: model)
+        XCTAssertNil(batch.task)
+        model.setActive(true)
+        XCTAssertNil(batch.task, "Foregrounding must not restart a pressure-paused export")
+        batch.start(model: model, assets: [assets[1]], format: .tiff, options: .init())
+        XCTAssertEqual(batch.pending?.id, jobID)
+        batch.resume(model: model)
+        await batch.task?.value
+        defer { batch.outputs.forEach { try? FileManager.default.removeItem(at: $0) } }
+        XCTAssertEqual(batch.outputs.count, 2)
+        XCTAssertEqual(batch.outputs.first, first)
+        XCTAssertNil(batch.pending)
+        XCTAssertNil(batch.pauseReason)
+    }
+
     private func open(_ asset: ImportedAsset, model: AppModel) async throws {
         model.select(asset.id)
         let opened = expectation(description: "photo selected")

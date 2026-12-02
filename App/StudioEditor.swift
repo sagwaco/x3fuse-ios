@@ -42,6 +42,7 @@ struct EditorView: View {
         return (asset.sourceName as NSString).pathExtension.uppercased()
     }
     private var exportLimited: Bool { model.imageInfo?.canExportFullResolution == false }
+    private var canExportRendered: Bool { model.selectedAsset != nil && model.selectedSaveError == nil && model.canStartBatchExport && !exportLimited }
     private var busy: Bool { model.isExporting || model.isBenchmarking || model.isTransferringRecipe || model.isApplyingLook || model.isImporting }
     private var editsLocked: Bool { busy || model.adjustment != nil || model.isCropping || model.selectionLoading || model.currentEdits == nil || model.selectedSaveError != nil }
     private var canOpenCrop: Bool { !editsLocked && sheet == nil && !importingSidecar && pendingSidecar == nil && model.canStartBatchExport }
@@ -418,15 +419,15 @@ struct EditorView: View {
                     .disabled(editsLocked || model.imageInfo == nil || model.isCropping).accessibilityIdentifier("editor.compare")
             }
             Section("Rendered image") {
-                Button("JPEG") { model.export(.jpeg) }.disabled(editsLocked || exportLimited)
-                Button("16-bit TIFF (sRGB)") { model.export(.tiff) }.disabled(editsLocked || exportLimited)
+                Button("JPEG") { model.export(.jpeg) }.disabled(!canExportRendered)
+                Button("16-bit TIFF (sRGB)") { model.export(.tiff) }.disabled(!canExportRendered)
                 if !sigma, model.imageInfo?.isProxy == true {
                     Button("Preview JPEG (up to 1536 px)") { model.exportPreviewJPEG() }
                         .disabled(editsLocked).accessibilityIdentifier("editor.exportPreview")
                 }
             }
             Button("Export options…", systemImage: "slider.horizontal.3") { sheet = .exportOptions }
-                .disabled(editsLocked || (!sigma && exportLimited) || !model.canStartBatchExport).accessibilityIdentifier("editor.exportOptions")
+                .disabled(model.selectedSaveError != nil || (!sigma && exportLimited) || !model.canStartBatchExport).accessibilityIdentifier("editor.exportOptions")
             if sigma {
                 Section("Original RAW") {
                     let x3i = model.selectedAsset?.sourceName.lowercased().hasSuffix(".x3i") == true

@@ -29,73 +29,82 @@ enum ImageSourceDecoder {
     // the shared engine applies the single saved EXIF orientation to previews and exports.
     static func decode(url: URL, availableMemory: UInt64, mode: AppleRAW.DecodeMode, whiteBalance: AppleRAW.WhiteBalance? = nil,
                        checkCancellation: () throws -> Void) throws -> AppleRAWImage {
-        if url.pathExtension.lowercased() == "dng" {
-            return try AppleRAW.decode(url: url, availableMemory: availableMemory, mode: mode, whiteBalance: whiteBalance,
-                                       checkCancellation: checkCancellation)
+        try autoreleasepool {
+            let source = try prepare(url: url, availableMemory: availableMemory, mode: mode, whiteBalance: whiteBalance,
+                                     checkCancellation: checkCancellation)
+            return try source.decode(url: url, availableMemory: availableMemory, checkCancellation: checkCancellation)
         }
-        return try autoreleasepool {
-            let revision = try AppleRAW.sourceHash(url, checkCancellation: checkCancellation)
-            guard let prefix = ImageSourceTypes.decoderPrefix(for: url),
-                  let expected = UTType(filenameExtension: url.pathExtension.lowercased()),
-                  let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  let identifier = CGImageSourceGetType(source), let type = UTType(identifier as String),
-                  type == expected || ([UTType.heic, .heif].contains(type) && [UTType.heic, .heif].contains(expected)),
-                  CGImageSourceGetStatus(source) == .statusComplete else {
-                throw AppleRAWError("The file is incomplete or its contents do not match the selected image format.")
+    }
+
+    static func prepare(url: URL, availableMemory: UInt64, mode: AppleRAW.DecodeMode, whiteBalance: AppleRAW.WhiteBalance?,
+                        checkCancellation: () throws -> Void) throws -> AppleRAW.Prepared {
+        if url.pathExtension.lowercased() == "dng" {
+            return try AppleRAW.prepare(url: url, availableMemory: availableMemory, mode: mode, whiteBalance: whiteBalance,
+                                        checkCancellation: checkCancellation)
+        }
+        let revision = try AppleRAW.sourceHash(url, checkCancellation: checkCancellation)
+        guard let prefix = ImageSourceTypes.decoderPrefix(for: url),
+              let expected = UTType(filenameExtension: url.pathExtension.lowercased()),
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let identifier = CGImageSourceGetType(source), let type = UTType(identifier as String),
+              type == expected || ([UTType.heic, .heif].contains(type) && [UTType.heic, .heif].contains(expected)),
+              CGImageSourceGetStatus(source) == .statusComplete else {
+            throw AppleRAWError("The file is incomplete or its contents do not match the selected image format.")
+        }
+        let index = CGImageSourceGetPrimaryImageIndex(source)
+        guard index < CGImageSourceGetCount(source),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any],
+              properties[kCGImagePropertyDNGDictionary as String] == nil else {
+            throw AppleRAWError("The source is not a supported photo or native camera RAW image.")
+        }
+        let primary: (width: Int, height: Int)?
+        if let width = properties[kCGImagePropertyPixelWidth as String] as? NSNumber,
+           let height = properties[kCGImagePropertyPixelHeight as String] as? NSNumber {
+            primary = try dimensions(CGSize(width: width.doubleValue, height: height.doubleValue))
+        } else { primary = nil }
+        let identity: String
+        var baseline: Double = 0
+        var asShot = AppleRAW.WhiteBalance(temperature: 6500, tint: 0)
+        let orientation: UInt16, plan: AppleRAW.DecodePlan, image: () throws -> CIImage, normalizeCoverage: Bool
+        if type.conforms(to: .rawImage) {
+            // Never fall back to the ImageIO image of a RAW: that may be its embedded JPEG.
+            guard let raw = CIRAWFilter(imageURL: url), raw.supportedDecoderVersions.contains(raw.decoderVersion),
+                  !raw.decoderVersion.rawValue.hasSuffix(".dng"),
+                  raw.properties[kCGImagePropertyDNGDictionary as String] == nil else {
+                throw AppleRAWError("Core Image has no native RAW decoder for this camera.")
             }
-            let index = CGImageSourceGetPrimaryImageIndex(source)
-            guard index < CGImageSourceGetCount(source),
-                  let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any],
-                  properties[kCGImagePropertyDNGDictionary as String] == nil else {
-                throw AppleRAWError("The source is not a supported photo or native camera RAW image.")
-            }
-            let primary: (width: Int, height: Int)?
-            if let width = properties[kCGImagePropertyPixelWidth as String] as? NSNumber,
-               let height = properties[kCGImagePropertyPixelHeight as String] as? NSNumber {
-                primary = try dimensions(CGSize(width: width.doubleValue, height: height.doubleValue))
-            } else { primary = nil }
-            let identity: String
-            var baseline: Double = 0
-            var asShot = AppleRAW.WhiteBalance(temperature: 6500, tint: 0)
-            let orientation: UInt16, plan: AppleRAW.DecodePlan, image: CIImage, normalizeCoverage: Bool
-            if type.conforms(to: .rawImage) {
-                // Never fall back to the ImageIO image of a RAW: that may be its embedded JPEG.
-                guard let raw = CIRAWFilter(imageURL: url), raw.supportedDecoderVersions.contains(raw.decoderVersion),
-                      !raw.decoderVersion.rawValue.hasSuffix(".dng"),
-                      raw.properties[kCGImagePropertyDNGDictionary as String] == nil else {
-                    throw AppleRAWError("Core Image has no native RAW decoder for this camera.")
-                }
-                orientation = UInt16(raw.orientation.rawValue)
-                let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: " ", with: "_")
-                identity = "\(prefix):\(os):\(type.identifier):\(raw.decoderVersion.rawValue)"
-                baseline = Double(raw.baselineExposure)
-                guard (1...8).contains(orientation), abs(baseline) <= 16 else { throw AppleRAWError("Invalid camera RAW metadata.") }
-                try AppleRAW.configure(raw, baseline: baseline)
-                asShot = try AppleRAW.applyWhiteBalance(whiteBalance, to: raw)
-                let (width, height) = try dimensions(raw.nativeSize)
-                // A camera's reported primary raster can include margins outside the native crop.
-                let stored = max(width * height, primary.map { $0.width * $0.height } ?? 0)
-                plan = try AppleRAW.decodePlan(width: width, height: height, mode: mode,
-                                               availableMemory: availableMemory, storedPixels: stored)
-                raw.scaleFactor = plan.scale
-                try checkCancellation()
+            orientation = UInt16(raw.orientation.rawValue)
+            let os = ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: " ", with: "_")
+            identity = "\(prefix):\(os):\(type.identifier):\(raw.decoderVersion.rawValue)"
+            baseline = Double(raw.baselineExposure)
+            guard (1...8).contains(orientation), abs(baseline) <= 16 else { throw AppleRAWError("Invalid camera RAW metadata.") }
+            try AppleRAW.configure(raw, baseline: baseline)
+            asShot = try AppleRAW.applyWhiteBalance(whiteBalance, to: raw)
+            let (width, height) = try dimensions(raw.nativeSize)
+            // A camera's reported primary raster can include margins outside the native crop.
+            let stored = max(width * height, primary.map { $0.width * $0.height } ?? 0)
+            plan = try AppleRAW.decodePlan(width: width, height: height, mode: mode,
+                                           availableMemory: availableMemory, storedPixels: stored)
+            raw.scaleFactor = plan.scale
+            image = {
                 guard let output = raw.outputImage else { throw AppleRAWError("Core Image could not decode the camera RAW.") }
-                image = output
-                normalizeCoverage = plan.scale < 1
-            } else {
-                guard whiteBalance == nil else { throw AppleRAWError("Camera white balance is not available for rendered photos.") }
-                guard ImageSourceTypes.photos.contains(type), let primary else {
-                    throw AppleRAWError("Missing photo dimensions.")
-                }
-                identity = "\(prefix):\(type.identifier)"
-                let exif = (properties[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue ?? 1
-                guard (1...8).contains(exif) else { throw AppleRAWError("Invalid photo orientation.") }
-                orientation = UInt16(exif)
-                plan = try AppleRAW.decodePlan(width: primary.width, height: primary.height, mode: mode,
-                                               availableMemory: availableMemory)
+                return output
+            }
+            normalizeCoverage = plan.scale < 1
+        } else {
+            guard whiteBalance == nil else { throw AppleRAWError("Camera white balance is not available for rendered photos.") }
+            guard ImageSourceTypes.photos.contains(type), let primary else {
+                throw AppleRAWError("Missing photo dimensions.")
+            }
+            identity = "\(prefix):\(type.identifier)"
+            let exif = (properties[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue ?? 1
+            guard (1...8).contains(exif) else { throw AppleRAWError("Invalid photo orientation.") }
+            orientation = UInt16(exif)
+            plan = try AppleRAW.decodePlan(width: primary.width, height: primary.height, mode: mode,
+                                           availableMemory: availableMemory)
+            image = {
                 var options: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true, kCGImageSourceShouldAllowFloat: true]
                 let decoded: CGImage?
-                try checkCancellation()
                 if plan.scale < 1 {
                     options[kCGImageSourceCreateThumbnailFromImageAlways] = true
                     options[kCGImageSourceCreateThumbnailWithTransform] = false
@@ -109,22 +118,14 @@ enum ImageSourceDecoder {
                 }
                 let color = CIImage(cgImage: decoded)
                 // The Rust renderer and its JPEG/TIFF exports are opaque. Flatten in linear light.
-                image = color.composited(over: CIImage(color: .black).cropped(to: color.extent))
-                normalizeCoverage = false
+                return color.composited(over: CIImage(color: .black).cropped(to: color.extent))
             }
-            try checkCancellation()
-            let (rgba, width, height) = try AppleRAW.linearPixels(image, plan: plan, availableMemory: availableMemory,
-                normalizeCoverage: normalizeCoverage, checkCancellation: checkCancellation)
-            guard try AppleRAW.sourceHash(url, checkCancellation: checkCancellation) == revision else {
-                throw AppleRAWError("The source changed during decoding. Reopen the image before editing.")
-            }
-            return AppleRAWImage(rgba: rgba, metadata: AppleRAWMetadata(
-                width: UInt32(width), height: UInt32(height),
-                originalWidth: UInt32(plan.width), originalHeight: UInt32(plan.height), orientation: orientation,
-                sourceRevision: revision, decoderIdentity: identity, baselineExposure: baseline, asShotTemperature: asShot.temperature,
-                asShotTint: asShot.tint, preparedWhiteBalance: whiteBalance),
-                canExportFullResolution: plan.width * plan.height <= AppleRAW.maximumPixels)
+            normalizeCoverage = false
         }
+        return AppleRAW.Prepared(plan: plan, metadata: AppleRAWMetadata(width: UInt32(plan.width), height: UInt32(plan.height),
+            originalWidth: UInt32(plan.width), originalHeight: UInt32(plan.height), orientation: orientation,
+            sourceRevision: revision, decoderIdentity: identity, baselineExposure: baseline, asShotTemperature: asShot.temperature,
+            asShotTint: asShot.tint, preparedWhiteBalance: whiteBalance), normalizeCoverage: normalizeCoverage, image: image)
     }
 
     private static func dimensions(_ size: CGSize) throws -> (Int, Int) {

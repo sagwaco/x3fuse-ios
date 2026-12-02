@@ -39,6 +39,7 @@ private struct ContentView: View {
                 LibraryView(model: model, startInPhotos: startInPhotos)
             }
         }
+        .safeAreaInset(edge: .bottom) { ExportJobBanner(batch: model.batchExport, model: model) }
         .preferredColorScheme(.dark)
         .onOpenURL { url in
             guard url.isFileURL else { return }

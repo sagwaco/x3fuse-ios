@@ -106,7 +106,7 @@ fn decoder_kind(value: &str) -> Option<Kind> {
 
 // The pixels use RGB coordinates, so the camera matrix is identity. XYZ maps to
 // linear sRGB; [1,1,1] leaves the decoder's applied white balance unchanged.
-fn calibration() -> WhiteBalanceCalibration {
+pub(super) fn calibration() -> WhiteBalanceCalibration {
     WhiteBalanceCalibration {
         camera_to_rgb: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
         xyz_to_camera: [
@@ -242,6 +242,134 @@ pub(super) fn apple_pixel_count(width: u32, height: u32) -> Result<usize> {
         .ok_or_else(|| invalid("Apple image dimensions must be 1..100,000,000 pixels"))
 }
 
+fn metadata_session(
+    path: &Path,
+    json: &str,
+    cancel: &AtomicBool,
+) -> Result<(Session, SceneLinearImage)> {
+    if json.len() > 4096 {
+        return Err(invalid("Apple RAW metadata is too large"));
+    }
+    let m: Metadata = serde_json::from_str(json).map_err(|e| invalid(format!("Apple RAW: {e}")))?;
+    apple_pixel_count(m.width, m.height)?;
+    let original = match (m.original_width, m.original_height) {
+        (None, None) => (m.width, m.height),
+        (Some(w), Some(h)) if w >= m.width && h >= m.height => {
+            apple_pixel_count(w, h)?;
+            (w, h)
+        }
+        _ => return Err(invalid("Invalid Apple RAW original dimensions")),
+    };
+    let kind = decoder_kind(&m.decoder_identity)
+        .ok_or_else(|| invalid("Unknown image decoder identity"))?;
+    if !(1..=8).contains(&m.orientation)
+        || !m.baseline_exposure.is_finite()
+        || !m.as_shot_temperature.is_finite()
+        || m.as_shot_temperature <= 0.
+        || !m.as_shot_tint.is_finite()
+        || m.prepared_white_balance
+            .as_ref()
+            .is_some_and(|wb| kind == Kind::Photo || !valid_white_balance(wb.temperature, wb.tint))
+        || m.source_revision.len() != 64
+        || !m
+            .source_revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid("Invalid Apple RAW metadata"));
+    }
+    let crop = user_crop(m.default_user_crop, m.orientation, kind)?;
+    if crop.is_some() != m.decoder_identity.ends_with(":user-crop-v1") {
+        return Err(invalid("DNG user crop does not match the decoder identity"));
+    }
+    if !fs::metadata(path)?.is_file() {
+        return Err(invalid("Apple RAW source must be a regular file"));
+    }
+    let stamp = Stamp::read(path)?;
+    check_source_format(path, kind, &m.decoder_identity, original)?;
+    if sha256(path, cancel)? != m.source_revision || Stamp::read(path)? != stamp {
+        return Err(Error(
+            X3F_ERR_CONFLICT,
+            "Apple RAW source changed during decode".into(),
+        ));
+    }
+    let default = EditRecipe {
+        crop,
+        film: None,
+        denoise: 0,
+        sharpen: 50.,
+        seed: u32::from_str_radix(&m.source_revision[..8], 16).unwrap_or(0),
+        ..Default::default()
+    };
+    let size = if (5..=8).contains(&m.orientation) {
+        (original.1, original.0)
+    } else {
+        original
+    };
+    let logical_dimensions = (original != (m.width, m.height)).then_some(original);
+    let session = Session {
+        path: path.into(),
+        sfd_required_bytes: None,
+        kind,
+        revision: m.source_revision,
+        profiles: Default::default(),
+        prepared_key: scene_key(&default),
+        default,
+        size,
+        as_shot: (m.as_shot_temperature, m.as_shot_tint),
+        prepared_apple_wb: m.prepared_white_balance.map(|wb| (wb.temperature, wb.tint)),
+        prepared: None,
+        apple_orientation: Some(m.orientation),
+        stamp,
+        decoder_identity: Some(m.decoder_identity),
+        logical_dimensions,
+    };
+    session.check_recipe(&session.default)?;
+    let scene = SceneLinearImage {
+        data: Vec::new(),
+        width: m.width,
+        height: m.height,
+        orientation: m.orientation,
+        white_balance: calibration(),
+        color_mode_calibration: None,
+    };
+    Ok((session, scene))
+}
+
+/// # Safety
+/// See the public header. No pixel storage or GPU device is created.
+#[no_mangle]
+pub unsafe extern "C" fn x3f_session_open_apple_metadata(
+    source_path: *const c_char,
+    metadata_json: *const c_char,
+    cancel: *const X3fCancel,
+    out: *mut *mut X3fSession,
+    error: *mut *mut c_char,
+) -> i32 {
+    ffi(error, || {
+        if out.is_null() {
+            return Err(invalid("out is NULL"));
+        }
+        // SAFETY: the caller provides a writable output.
+        unsafe {
+            *out = ptr::null_mut();
+        }
+        let none = AtomicBool::new(false);
+        let cancel = token(cancel, &none);
+        check(cancel)?;
+        // SAFETY: the caller provides NUL-terminated strings or NULL.
+        let path = Path::new(unsafe { text(source_path, "source_path") }?);
+        let json = unsafe { text(metadata_json, "metadata_json") }?;
+        let (session, _) = metadata_session(path, json, cancel)?;
+        session.check_full_resolution()?;
+        // SAFETY: out was checked and owns the new session after return.
+        unsafe {
+            *out = Box::into_raw(Box::new(X3fSession(Mutex::new(session))));
+        }
+        Ok(())
+    })
+}
+
 /// # Safety
 /// See the public header. The buffer is borrowed only for this call.
 #[no_mangle]
@@ -268,63 +396,25 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
         // SAFETY: the caller provides NUL-terminated strings or NULL.
         let path = Path::new(unsafe { text(source_path, "source_path") }?);
         let json = unsafe { text(metadata_json, "metadata_json") }?;
-        if json.len() > 4096 {
-            return Err(invalid("Apple RAW metadata is too large"));
-        }
-        let m: Metadata =
-            serde_json::from_str(json).map_err(|e| invalid(format!("Apple RAW: {e}")))?;
-        let pixels = apple_pixel_count(m.width, m.height)?;
-        let original = match (m.original_width, m.original_height) {
-            (None, None) => (m.width, m.height),
-            (Some(w), Some(h)) if w >= m.width && h >= m.height => {
-                apple_pixel_count(w, h)?;
-                (w, h)
-            }
-            _ => return Err(invalid("Invalid Apple RAW original dimensions")),
-        };
-        let kind = decoder_kind(&m.decoder_identity)
-            .ok_or_else(|| invalid("Unknown image decoder identity"))?;
-        if !(1..=8).contains(&m.orientation)
-            || !m.baseline_exposure.is_finite()
-            || !m.as_shot_temperature.is_finite()
-            || m.as_shot_temperature <= 0.
-            || !m.as_shot_tint.is_finite()
-            || m.prepared_white_balance.as_ref().is_some_and(|wb| {
-                kind == Kind::Photo || !valid_white_balance(wb.temperature, wb.tint)
-            })
-            || m.source_revision.len() != 64
-            || !m
-                .source_revision
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || float_count
-                != pixels
-                    .checked_mul(4)
-                    .ok_or_else(|| invalid("RGBA size overflow"))?
+        let (mut session, mut scene) = metadata_session(path, json, cancel)?;
+        let pixels = apple_pixel_count(scene.width, scene.height)?;
+        if float_count
+            != pixels
+                .checked_mul(4)
+                .ok_or_else(|| invalid("RGBA size overflow"))?
             || float_count > isize::MAX as usize / std::mem::size_of::<f32>()
             || rgba.is_null()
             || !(rgba as usize).is_multiple_of(std::mem::align_of::<f32>())
         {
             return Err(invalid("Invalid Apple RAW metadata or RGBA buffer"));
         }
-        let crop = user_crop(m.default_user_crop, m.orientation, kind)?;
-        if crop.is_some() != m.decoder_identity.ends_with(":user-crop-v1") {
-            return Err(invalid("DNG user crop does not match the decoder identity"));
-        }
-        if !fs::metadata(path)?.is_file() {
-            return Err(invalid("Apple RAW source must be a regular file"));
-        }
-        let stamp = Stamp::read(path)?;
-        check_source_format(path, kind, &m.decoder_identity, original)?;
-        if sha256(path, cancel)? != m.source_revision || Stamp::read(path)? != stamp {
-            return Err(Error(
-                X3F_ERR_CONFLICT,
-                "Apple RAW source changed during decode".into(),
-            ));
-        }
         let mut data = Vec::new();
-        data.try_reserve_exact(pixels * 3)
-            .map_err(|_| invalid("Cannot allocate Apple RAW RGB buffer"))?;
+        data.try_reserve_exact(pixels * 3).map_err(|_| {
+            Error(
+                X3F_ERR_RESOURCE,
+                "Cannot allocate Apple RAW RGB buffer".into(),
+            )
+        })?;
         // SAFETY: count, alignment and size are checked. The caller guarantees
         // that this many initialized floats remain readable for this call.
         let rgba = unsafe { std::slice::from_raw_parts(rgba, float_count) };
@@ -337,59 +427,10 @@ pub unsafe extern "C" fn x3f_session_open_apple_raw(
                 data.extend_from_slice(&p[..3]);
             }
         }
-        let prepared = PreparedImage::new(
-            SceneLinearImage {
-                data,
-                width: m.width,
-                height: m.height,
-                orientation: m.orientation,
-                white_balance: calibration(),
-                color_mode_calibration: None,
-            },
-            cancel,
-        )?
-        .with_dng_source(false);
+        scene.data = data;
+        session.prepared = Some(PreparedImage::new(scene, cancel)?.with_dng_source(false));
         check(cancel)?;
-        if Stamp::read(path)? != stamp
-            || sha256(path, cancel)? != m.source_revision
-            || Stamp::read(path)? != stamp
-        {
-            return Err(Error(
-                X3F_ERR_CONFLICT,
-                "Apple RAW source changed during preparation".into(),
-            ));
-        }
-        let default = EditRecipe {
-            crop,
-            film: None,
-            denoise: 0,
-            sharpen: 50.,
-            seed: u32::from_str_radix(&m.source_revision[..8], 16).unwrap_or(0),
-            ..Default::default()
-        };
-        let size = if (5..=8).contains(&m.orientation) {
-            (original.1, original.0)
-        } else {
-            original
-        };
-        let logical_dimensions = (original != (m.width, m.height)).then_some(original);
-        let session = Session {
-            path: path.into(),
-            sfd_required_bytes: None,
-            kind,
-            revision: m.source_revision,
-            profiles: Default::default(),
-            prepared_key: scene_key(&default),
-            default,
-            size,
-            as_shot: (m.as_shot_temperature, m.as_shot_tint),
-            prepared_apple_wb: m.prepared_white_balance.map(|wb| (wb.temperature, wb.tint)),
-            prepared: Some(prepared),
-            stamp,
-            decoder_identity: Some(m.decoder_identity),
-            logical_dimensions,
-        };
-        session.check_recipe(&session.default)?;
+        session.verify_revision(cancel)?;
         // SAFETY: out was checked and owns the new session after return.
         unsafe {
             *out = Box::into_raw(Box::new(X3fSession(Mutex::new(session))));
